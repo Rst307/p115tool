@@ -42,9 +42,7 @@ export function withTelegram(Base, name) {
             const header=cloneVNode(node);
             header.dynamicChildren=null;header.patchFlag=0;
             header.children=[h('div',[
-              h('div',{class:'p115-eyebrow'},'115 工具箱 · Telegram'),
-              h('h2','Telegram 频道订阅'),
-              h('p','管理账号连接、频道订阅和虚拟资源导入。'),
+              h('h2','Telegram 订阅'),
             ]),h('button',{type:'button',class:'p115-tg-button',onClick:()=>context.emit('close')},'关闭')];
             return [header];
           }

@@ -44,3 +44,25 @@
 .p115-ui .v-btn{letter-spacing:0}
 .p115-ui .v-btn:focus-visible{outline:2px solid rgb(var(--v-theme-primary));outline-offset:3px}
 @media(max-width:600px){.p115-ui{padding:18px 12px}.p115-ui .p115-header{flex-direction:column;gap:16px}.p115-ui .p115-section{padding:18px 16px;border-radius:12px}.p115-ui .p115-grid{grid-template-columns:1fr;gap:20px}.p115-ui .p115-metrics{grid-template-columns:repeat(2,minmax(0,1fr));gap:20px 0}.p115-ui .p115-metric:nth-child(2){border-right:0}.p115-ui .p115-metric strong{font-size:26px}.p115-ui .p115-savebar{padding:16px;flex-wrap:wrap}.p115-ui .p115-savebar .v-btn{width:100%}.p115-ui .p115-count{margin-left:0;margin-right:8px}.p115-ui .p115-section-heading{gap:10px}}
+
+/* Shared native layout: use MoviePilot's light/dark theme tokens. */
+.p115-ui{max-width:1040px;padding:20px 24px}
+.p115-ui .p115-header{align-items:center;margin-bottom:16px;gap:12px}
+.p115-ui h2{font-size:22px;letter-spacing:0}
+.p115-ui .p115-section{border-radius:10px;padding:20px;margin-bottom:14px}
+.p115-ui .p115-section-heading{margin-bottom:16px;gap:12px}
+.p115-ui .p115-grid{gap:16px}
+.p115-ui .p115-empty{padding:16px;border-radius:8px}
+.p115-ui .p115-savebar{padding:14px 20px;border-radius:10px;margin-top:16px}
+.p115-ui .p115-savebar p{max-width:100%}
+.p115-ui .p115-feature-icon{width:36px;height:36px;border-radius:8px}
+.p115-ui .p115-metrics{padding:16px 0;border-radius:8px}
+.p115-ui .p115-metric strong{font-size:26px}
+.p115-ui .p115-disclosure{margin:12px 0;border-top:1px solid rgba(var(--v-theme-on-surface),.1)}
+.p115-ui .p115-disclosure>summary{cursor:pointer;padding:12px 0;color:rgba(var(--v-theme-on-surface),.75);font-size:13px;min-height:44px;box-sizing:border-box}
+.p115-ui .p115-disclosure>summary small{display:block;padding-left:16px;line-height:1.65}
+.p115-ui .p115-disclosure-body{padding:0 0 12px}
+.p115-ui .p115-disclosure-body>.p115-note{margin:0!important}
+.p115-ui .p115-disclosure:focus-within{border-color:rgba(var(--v-theme-primary),.5)}
+
+@media(max-width:600px){.p115-ui{padding:16px 12px}.p115-ui .p115-header{flex-direction:row;align-items:center;gap:8px}.p115-ui h2{font-size:20px}.p115-ui .p115-section{padding:16px 12px}.p115-ui .p115-grid{grid-template-columns:1fr;gap:12px}.p115-ui .p115-savebar{padding:12px}}

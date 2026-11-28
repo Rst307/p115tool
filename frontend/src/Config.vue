@@ -143,7 +143,7 @@ async function save() {
 <template>
 <section class="p115-ui p115-config">
   <header class="p115-header">
-    <div><div class="p115-eyebrow">115 工具箱 · 设置</div><h2>按功能配置你的工具箱</h2><p>整理、STRM、存储和通用连接分别配置；切换板块会保留未保存的修改。</p></div>
+    <div><h2>115 工具箱设置</h2></div>
     <v-btn variant="text" @click="emit('close')">关闭</v-btn>
   </header>
   <v-alert v-if="error" type="error" variant="tonal" class="mb-4" role="alert">{{error}}</v-alert>
@@ -156,7 +156,10 @@ async function save() {
     <v-btn variant="tonal" class="mt-3 mb-5" prepend-icon="mdi-folder-search-outline" @click="open('temp_cid')">选择临时副本目录</v-btn>
     <v-text-field v-model="config.temp_days" type="number" min="1" max="365" label="临时副本保留天数" variant="outlined" hint="1–365天，默认7天。从转存完成时起算；修改后也适用于已有副本。" persistent-hint/>
     <v-switch v-model="config.temp_cleanup" label="自动清理到期临时副本" color="primary" hide-details class="mt-4"/>
-    <p class="p115-note mt-3">每小时15分检查。每次播放请求延后至少24小时清理；分享无法验证或副本身份变化时保留文件。只删除已记录的临时视频，保留空子目录。</p>
+    <details class="p115-disclosure"><summary>查看详细说明</summary><div class="p115-disclosure-body"><p class="p115-note mt-3">每小时15分检查。每次播放请求延后至少24小时清理；分享无法验证或副本身份变化时保留文件。只删除已记录的临时视频，保留空子目录。</p></div></details>
+    <details class="p115-disclosure">
+      <summary><span>回收站永久删除</span><small>定向删除{{config.recycle_purge ? '已开启' : '已关闭'}} · 每日清空{{config.recycle_empty_scheduled ? '已开启' : '已关闭'}} · 永久删除后无法恢复</small></summary>
+      <div class="p115-disclosure-body">
     <v-switch v-model="config.recycle_purge" label="删除后自动从回收站永久删除" color="primary" hide-details class="mt-4"/>
     <p class="p115-note mt-3">默认关闭。开启后仅处理插件本次实际转虚拟和临时副本清理删除的视频，永久删除后无法从回收站恢复。不会清空回收站或补删历史文件。无法核实身份、接口失败或结果未知时停止，并保留检查点，不自动重试。</p>
     <v-text-field v-model="config.recycle_password" type="password" maxlength="6" autocomplete="off" label="115回收站安全密钥" variant="outlined" hint="本次实际转虚拟选择永久删除时也需填写六位数字并保存，无需开启全局自动永久删除。" persistent-hint class="mt-4"/>
@@ -164,7 +167,9 @@ async function save() {
     <v-alert type="warning" variant="tonal" class="mt-3">开启后每天永久删除执行时回收站内的全部条目，包括历史文件、手动删除及其他应用删除的文件，无法恢复。请确认回收站中没有需要保留的文件。</v-alert>
     <v-switch v-model="config.recycle_empty_scheduled" label="每天清空整个115回收站（不可恢复）" color="error" hide-details class="mt-4"/>
     <v-text-field v-model="config.recycle_empty_time" :disabled="!config.recycle_empty_scheduled" type="time" label="每日清空时间" hint="北京时间（Asia/Shanghai），默认04:00。需填写上方六位安全密钥。" persistent-hint variant="outlined" class="mt-4"/>
-    <p class="p115-note mt-3">默认关闭，保存后生效。先记录条目快照，再分批永久删除并核实；执行过程中新增的条目留到下次。其他插件存储或STRM任务运行时跳过本次。结果未知时暂停后续清空，仅只读核实，不自动重试删除；可在存储页查看状态。</p>
+    <details class="p115-disclosure"><summary>查看详细说明</summary><div class="p115-disclosure-body"><p class="p115-note mt-3">默认关闭，保存后生效。先记录条目快照，再分批永久删除并核实；执行过程中新增的条目留到下次。其他插件存储或STRM任务运行时跳过本次。结果未知时暂停后续清空，仅只读核实，不自动重试删除；可在存储页查看状态。</p></div></details>
+      </div>
+    </details>
     </template>
   </section>
   <div v-if="tab==='connection'" class="p115-section p115-enable">
@@ -191,7 +196,9 @@ async function save() {
       </template>
       <v-btn v-else-if="seedSaved && !renewalSeedChanged" variant="text" class="mb-3" @click="renewalSeed='';renewalSeedChanged=true;saved=false">清除已保存的备用 Cookie</v-btn>
     </template>
+    <details class="p115-disclosure"><summary>高级连接设置</summary><div class="p115-disclosure-body">
     <v-text-field v-model="config.request_timeout" type="number" min="5" max="120" label="115请求超时（秒）" hint="5–120秒，默认30秒" persistent-hint variant="outlined" density="comfortable"/>
+    </div></details>
   </section>
   <section v-if="tab==='strm'" class="p115-section">
     <h3 class="mb-4">输出与播放</h3>
@@ -214,15 +221,20 @@ async function save() {
     <div v-if="manualOpen[group.field]" class="p115-manual mt-4"><div class="p115-grid"><v-text-field v-model="cid[group.field]" label="115目录ID" inputmode="numeric" variant="outlined" density="comfortable" hide-details/><v-text-field v-model="prefix[group.field]" label="完整网盘路径" placeholder="/emby/电视剧" variant="outlined" density="comfortable" hide-details/></div><v-btn variant="tonal" class="mt-3" @click="manual(group.field)">添加目录</v-btn></div>
     <div v-if="group.field==='source_cids'" class="p115-note mt-4">已有电影、电视剧及类别目录会沿用分类；其他文件交由MoviePilot识别。直接选中类别或影片目录，也会保留上层分类。</div>
   </section>
-  <section v-if="tab==='strm'" class="p115-section">
-    <div class="p115-section-heading"><div><h3>自动生成STRM</h3><p>手动生成随时可用，也可设置每天自动更新。</p></div></div>
+  <details v-if="tab==='strm'" class="p115-disclosure">
+    <summary><span>自动生成STRM</span><small>{{config.auto_after_transfer || config.scheduled ? '已开启' : '未开启'}}</small></summary>
+    <div class="p115-disclosure-body">
+    <div class="p115-section-heading"><div><p>手动生成随时可用，也可设置每天自动更新。</p></div></div>
     <v-switch v-model="config.auto_after_transfer" label="整理完成后自动生成STRM" color="primary" hide-details class="mb-2"/>
-    <p class="p115-note mb-4">默认关闭。开启并保存后，检测MoviePilot成功整理到115，连续事件合并等待10秒，再扫描上方STRM媒体库。请确保生成源包含整理目标；扫描期间收到的新事件会补扫一次。</p>
+    <details class="p115-disclosure"><summary>查看详细说明</summary><div class="p115-disclosure-body"><p class="p115-note mb-4">默认关闭。开启并保存后，检测MoviePilot成功整理到115，连续事件合并等待10秒，再扫描上方STRM媒体库。请确保生成源包含整理目标；扫描期间收到的新事件会补扫一次。</p></div></details>
     <v-switch v-model="config.scheduled" label="每天自动生成STRM" color="primary" hide-details class="mb-4"/>
     <div class="p115-grid"><v-text-field v-model="config.scan_time" :disabled="!config.scheduled" type="time" label="每日生成时间" hint="北京时间" persistent-hint variant="outlined" density="comfortable"/></div>
-  </section>
-  <section v-if="tab==='strm'" class="p115-section">
-    <div class="p115-section-heading"><div><h3>Emby 本地 302 代理</h3><p>在家内网直接把 STRM 换算成 115 直链返回给客户端，外网不再二次访问 MoviePilot。</p></div></div>
+    </div>
+  </details>
+  <details v-if="tab==='strm'" class="p115-disclosure">
+    <summary><span>Emby 本地 302 代理</span><small>{{config.emby_proxy_enabled ? '已开启' : '未开启'}}</small></summary>
+    <div class="p115-disclosure-body">
+    <div class="p115-section-heading"><div><p>在家内网直接把 STRM 换算成 115 直链返回给客户端，外网不再二次访问 MoviePilot。</p></div></div>
     <v-switch v-model="config.emby_proxy_enabled" label="启用 Emby 本地 302 代理" color="primary" hide-details class="mb-3"/>
     <div class="p115-grid">
       <v-text-field v-model="config.emby_url" :disabled="!config.emby_proxy_enabled" label="内网 Emby 地址" placeholder="http://192.168.0.2:8096" variant="outlined" density="comfortable" hint="填写 MoviePilot 容器能访问到的 Emby 地址。" persistent-hint/>
@@ -230,19 +242,23 @@ async function save() {
     </div>
     <v-switch v-model="config.emby_proxy_direct_path" :disabled="!config.emby_proxy_enabled" label="PlaybackInfo 同步替换 Path 为 115 直链（关闭时默认 0ms 放行并后台并行预热，推荐关闭）" color="primary" hide-details class="mt-4"/>
     <p class="p115-note mt-3">开启代理后把 Cloudflare Tunnel / 反代指向此端口（如 8095）。关闭上方同步替换开关时，PlaybackInfo 立即返回并在后台并行预热 115 直链，stream 请求到达即可 0ms 返回 302，比同步等待更快且兼容全部 Emby 客户端。</p>
-  </section>
+    </div>
+  </details>
   <section v-if="tab==='organize'" class="p115-section">
     <h3>整理目标媒体库</h3>
     <v-select v-model="config.organize_target_cid" :items="config.source_cids.map(item=>({cid:String(item.cid ?? item),title:item.prefix || '/'}))" item-title="title" item-value="cid" clearable @update:model-value="value=>config.organize_target_cid=value || ''" label="115 STRM媒体库目标" variant="outlined" class="mt-4" hint="从STRM板块配置的网盘媒体库中选择。仅一个媒体库时自动使用；多个时必须明确选择。" persistent-hint/>
-    <p class="p115-note mt-3">目标是115网盘中保存视频的目录。本地STRM输出目录用于保存播放文件。MoviePilot继续负责识别、命名和分类，请在宿主配置相同的115媒体库。</p>
+    <details class="p115-disclosure"><summary>查看详细说明</summary><div class="p115-disclosure-body"><p class="p115-note mt-3">目标是115网盘中保存视频的目录。本地STRM输出目录用于保存播放文件。MoviePilot继续负责识别、命名和分类，请在宿主配置相同的115媒体库。</p></div></details>
   </section>
-  <section v-if="tab==='organize'" class="p115-section">
-    <h3>定时整理</h3><p class="p115-note mt-2">每天把全部待整理目录交给MoviePilot，移动到指定的115 STRM媒体库，成功后原目录不再保留已移动文件。</p>
+  <details v-if="tab==='organize'" class="p115-disclosure">
+    <summary><span>定时整理</span><small>{{config.organize_scheduled ? '已开启' : '未开启'}}</small></summary>
+    <div class="p115-disclosure-body">
+    <p class="p115-note mt-2">每天把全部待整理目录交给MoviePilot，移动到指定的115 STRM媒体库，成功后原目录不再保留已移动文件。</p>
     <v-switch v-model="config.organize_scheduled" label="每天自动整理" color="primary" hide-details class="mb-4"/>
     <v-text-field v-model="config.organize_time" :disabled="!config.organize_scheduled" type="time" label="每日整理时间" hint="北京时间（Asia/Shanghai）" persistent-hint variant="outlined" density="comfortable"/>
-    <v-alert v-if="config.organize_scheduled && !config.organize_cids.length" type="warning" variant="tonal" class="mt-4">请先添加待整理目录，空列表不会启动定时任务。</v-alert>
-    <p class="p115-note mt-4">默认关闭，保存后生效。STRM生成中则跳过当次整理；提交结果未知会关闭定时整理，请核实宿主任务后再开启。整理进度在MoviePilot查看。</p>
-  </section>
+    <details class="p115-disclosure"><summary>查看详细说明</summary><div class="p115-disclosure-body"><p class="p115-note mt-4">默认关闭，保存后生效。STRM生成中则跳过当次整理；提交结果未知会关闭定时整理，请核实宿主任务后再开启。整理进度在MoviePilot查看。</p></div></details>
+    </div>
+  </details>
+    <v-alert v-if="tab==='organize' && config.organize_scheduled && !config.organize_cids.length" type="warning" variant="tonal" class="mt-4">请先添加待整理目录，空列表不会启动定时任务。</v-alert>
   <footer class="p115-savebar"><div aria-live="polite"><strong>{{saved ? '配置已交由MoviePilot保存' : '设置完成后，记得保存'}}</strong><p>{{saved ? '返回对应功能板块即可操作。' : '浏览目录需先保存连接设置并启用插件。'}}</p></div><v-btn color="primary" :loading="busy" :disabled="busy" prepend-icon="mdi-content-save-outline" @click="save">保存配置</v-btn></footer>
   <v-dialog :model-value="scanOpen" max-width="420" @update:model-value="value=>{if(!value)closeScan()}">
     <v-card class="p115-ui" title="115 扫码登录">

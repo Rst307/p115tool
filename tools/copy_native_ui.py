@@ -35,6 +35,8 @@ def copy():
             raise ValueError('Unscoped host component CSS is forbidden')
         payload[name] = content.encode('utf-8')
         pending.extend(re.findall(r'["\'](?:\./)?([^/"\']+\.(?:js|css))["\']', content))
+    shared = next(name for name in payload if name.startswith('__federation_fn_import-'))
+    styles = [name for name in payload if name.endswith('.css')]
     telegram = ROOT / 'frontend/telegram'
     if telegram.is_dir():
         # The later repository adds Telegram as wrappers over the original Vue
@@ -44,16 +46,31 @@ def copy():
             wrapper = telegram / (component.lower() + '.js')
             content = re.sub(r'__federation_expose_' + component + r'-[^\x27\"]+\.js', baseline, wrapper.read_text('utf-8'))
             wrapper.write_bytes(content.encode('utf-8'))
+        # Rebind extension imports/styles as well as the exposed components.
+        # Vite's content hashes change whenever the native UI changes.
+        for path in sorted(telegram.glob('*.js')):
+            content = re.sub(r'__federation_fn_import-[\w-]+\.js', shared, path.read_text('utf-8'))
+            if path.name == 'remoteEntry.js':
+                content = re.sub(r'\["[^\"]+\.css","telegram.css"\]',
+                                 json.dumps([*styles, 'telegram.css'], separators=(',', ':')), content)
+            path.write_text(content, encoding='utf-8')
+        payload['telegram-request.js'] = (ROOT / 'frontend/src/host.js').read_bytes()
         for name, output in (('panel.js','telegram-panel.js'), ('config.js','telegram-config.js'),
                              ('navigation.js','telegram-navigation.js'), ('page.js','telegram-page.js'),
                              ('telegram.css','telegram.css'), ('remoteEntry.js','remoteEntry.js')):
             payload[output] = (telegram / name).read_text('utf-8').encode('utf-8')
     target.mkdir(parents=True, exist_ok=True)
+    previous = json.loads((target.parent / 'manifest.json').read_text('utf-8')).get('files', {})
+    for name in previous.keys() - payload.keys():
+        if Path(name).name != name:
+            raise ValueError('Invalid previous federation asset')
+        (target / name).unlink(missing_ok=True)
     for name, content in payload.items():
         (target / name).write_bytes(content)
     sources = [ROOT / 'frontend/package.json', ROOT / 'frontend/package-lock.json',
                ROOT / 'frontend/index.html', ROOT / 'frontend/vite.config.js', *sorted((ROOT / 'frontend/src').glob('*'))]
     if telegram.is_dir(): sources += sorted(telegram.glob('*'))
+    sources += [ROOT / 'tools/copy_native_ui.py', ROOT / 'tools/build_telegram_ui.py']
     manifest = {'files': {name: hashlib.sha256(content).hexdigest() for name, content in sorted(payload.items())},
                 'sources': {path.relative_to(ROOT).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest() for path in sources}}
     (ROOT / 'plugins.v2/p115tool/dist/manifest.json').write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')

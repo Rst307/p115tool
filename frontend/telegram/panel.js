@@ -1,11 +1,11 @@
 import {importShared} from './__federation_fn_import-E6wRZccp.js';
-import {p as request, r as requestError} from './ui-8x_RroF5.js';
+import {post as request, requestErrorMessage as requestError} from './telegram-request.js';
 const {h, ref, watch, nextTick, onMounted, onUnmounted} = await importShared('vue');
 let nextId=0;
 
 const labels = {
-  DISABLED:'订阅已关闭', CONNECTING:'正在连接', LOGIN_REQUIRED:'请登录 Telegram 账号',
   COOKIE_MODE_REQUIRED:'导入已暂停，请在通用连接中切换到 115 Cookie 模式',
+  DISABLED:'订阅已关闭', CONNECTING:'正在连接', LOGIN_REQUIRED:'请登录 Telegram 账号',
   CODE_SENT:'验证码已发送，请在 Telegram 或短信中查看', CODE_COOLDOWN:'请等待60秒后再发送验证码',
   PASSWORD_REQUIRED:'此账号开启了二步验证，请填写密码后登录', AUTHORIZED:'登录成功',
   ALREADY_AUTHORIZED:'账号会话已登录，无需重新发送验证码',
@@ -104,8 +104,11 @@ export default {
         h('small',`${item.channel} / 消息 ${item.message_id}`),
       ]);
     }
-    function button(text, click, disabled=false) {
-      return h('button',{type:'button',class:'p115-tg-button',disabled:busy.value||disabled,onClick:click},text);
+    function button(text, click, disabled=false, primary=false) {
+      return h('button',{type:'button',class:['p115-tg-button',primary?'p115-tg-primary':''],disabled:busy.value||disabled,onClick:click},text);
+    }
+    function details(title, children) {
+      return h('details',{class:'p115-disclosure'},[h('summary',title),h('div',{class:'p115-disclosure-body'},children)]);
     }
     function input(title, key, options={}) {
       const {hint,...attrs}=options;
@@ -134,7 +137,7 @@ export default {
           network.error?h('small',label(network.error)):null,
         ]),
         button(network.state==='CHECKING'?'检测中…':'检测梯子',()=>action('telegram_check_network'),network.state==='CHECKING'),
-        h('small','检测 MoviePilot 服务器到 Telegram 的连通性，使用已保存的订阅方式和代理；修改后请先保存。未配置代理时可检测系统 VPN／直连。启用订阅后每5分钟复检；可用不代表账号已登录或所有频道均可读取。'),
+        details('检测说明',[h('p','使用已保存的订阅方式和代理，修改后请先保存。未配置代理时检测服务器 VPN／直连；启用订阅后每5分钟复检。网络可用不代表账号已登录或所有频道均可读取。')]),
       ]);
     }
     watch(()=>props.active,active=>{if(active) refresh();});
@@ -154,20 +157,19 @@ export default {
         loading.value&&!loaded.value?h('p','正在读取设置…'):null,
         loaded.value?h('div',{role:'tabpanel',id:`${id}-panel-${section.value}`,'aria-labelledby':`${id}-tab-${section.value}`},[
           section.value==='connection'?h('div',[
-          h('h3','连接设置'),
           h('label',{class:'p115-tg-field'},[h('span','订阅方式'),h('select',{'aria-label':'订阅方式',value:form.value.mode,disabled:busy.value,
             onChange:event=>{form.value.mode=event.target.value;phone.value='';code.value='';password.value='';}},[
               h('option',{value:'web'},'公开网页（免 API、免登录）'),
               h('option',{value:'account'},'Telegram 账号（需要 API）'),
             ])]),
-          h('p',form.value.mode==='web'?'直接读取公开频道网页，不需要申请 API 或登录 Telegram。保存连接设置后，到“频道订阅”添加公开频道并启用。':'先保存 API 凭证，再登录用于读取频道的普通 Telegram 账号。'),
+          h('p',form.value.mode==='web'?'保存后，在“频道订阅”添加公开频道即可。':'先保存 API 凭证，再登录 Telegram 账号。'),
           form.value.mode==='account'?h('div',{class:'p115-tg-grid'},[
             input('Telegram API ID','api_id',{inputmode:'numeric',hint:'在 my.telegram.org 的 API development tools 获取。'}),
             input('Telegram API Hash','api_hash',{type:'password',autocomplete:'new-password',placeholder:status.value.settings.api_hash_set?'已保存；留空保留':'32位 API Hash'}),
           ]):null,
           input('Telegram 代理（可选）','proxy',{type:'password',autocomplete:'new-password',placeholder:status.value.settings.proxy_set?'已保存；留空保留':'socks5://host:1080 或 http://host:8080',hint:'填写 MoviePilot 容器能访问的地址，支持用户名与密码；代理只用于 Telegram。'}),
           h('label',{class:'p115-tg-check'},[h('input',{type:'checkbox',checked:form.value.clear_proxy,onChange:e=>form.value.clear_proxy=e.target.checked}),'清除已保存的代理']),
-          h('div',{class:'p115-tg-actions'},[button('保存连接设置',save)]),
+          h('div',{class:'p115-tg-actions'},[button('保存连接设置',save,false,true)]),
           networkStatus(),
           form.value.mode==='account'?h('fieldset',{class:'p115-tg-login'},[
             h('legend',status.value.authorized?'Telegram 账号已登录':'登录 Telegram 账号'),
@@ -181,24 +183,21 @@ export default {
           ]):null,
           ]):null,
           section.value==='subscription'?h('div',[
-          h('h3','频道订阅'),
-          h('p','自动提取115分享、虚拟整理并生成STRM。导入时不转存视频，播放时才临时转存。'),
+          h('p','提取115分享并生成STRM，播放时按需转存。'),
           h('label',{class:'p115-tg-check'},[h('input',{type:'checkbox',checked:form.value.enabled,onChange:e=>form.value.enabled=e.target.checked}),'启用频道订阅']),
           h('label',{class:'p115-tg-check'},[h('input',{type:'checkbox',checked:form.value.auto_upgrade,onChange:e=>form.value.auto_upgrade=e.target.checked}),'自动替换更高画质资源']),
-          h('p','同一TMDB电影或同季同集先比较清晰度，同清晰度按 REMUX > Blu-ray > WEB-DL > WEBRip > HDTV。未知画质、不同剪辑／HDR／配音版本不互换，不按大小或编码猜测。新分享只读验证通过后切换来源，保留原STRM路径和播放地址；旧来源留作备用，导入不转存、不删除视频。'),
+          details('画质升级规则',[h('p','同一TMDB电影或同季同集先比较清晰度，同清晰度按 REMUX > Blu-ray > WEB-DL > WEBRip > HDTV。未知画质、不同剪辑／HDR／配音版本不互换，不按大小或编码猜测。新分享只读验证通过后切换来源，保留原STRM路径和播放地址；旧来源留作备用，导入不转存、不删除视频。')]),
           h('label',{class:'p115-tg-field'},[h('span','频道（每行一个，最多30个）'),h('textarea',{'aria-label':'频道（每行一个，最多30个）',rows:4,value:form.value.channels,placeholder:form.value.mode==='web'?'@channel_name\nhttps://t.me/channel_name':'@channel_name\nhttps://t.me/channel_name\n-1001234567890',onInput:e=>form.value.channels=e.target.value}),h('small',form.value.mode==='web'?'只需填写公开频道名或频道网址，无需加入频道。支持 t.me/s/频道名；私有频道、邀请链接及受限网页不可读取。':'请先在此账号中加入频道。私有频道填写 -100 开头的频道ID；不接受邀请链接，不会自动加入。')]),
-          h('div',{class:'p115-tg-grid'},[
+          details('检查频率与首次回看',[h('div',{class:'p115-tg-grid'},[
             input('检查间隔（秒）','interval',{type:'number',min:30,max:3600}),
             input('首次回看消息数','history_limit',{type:'number',min:0,max:500,hint:'默认0：从首次成功检查时的最新消息开始；1–500：首次导入最近消息。已有进度的频道继续读取新消息。'}),
-          ]),
-          form.value.mode==='web'?h('p','网页模式按页续读新消息；频道不存在、网页受限或解析失败时保留进度并提示。消息编辑及网页未公开的内容不自动获取。'):null,
-          h('div',{class:'p115-tg-actions'},[button('保存订阅设置',save),button('立即检查',()=>action('telegram_poll'),!status.value.settings.enabled)]),
+          ]),form.value.mode==='web'?h('p','网页模式按页续读；读取失败时保留进度。消息编辑及网页未公开的内容不自动获取。'):null]),
+          h('div',{class:'p115-tg-actions'},[button('保存订阅设置',save,false,true),button('立即检查',()=>action('telegram_poll'),!status.value.settings.enabled)]),
           status.value.channels.length?h('ul',status.value.channels.map(c=>h('li',{key:c.channel},`${c.channel}：${label(c.state)}`))):null,
           ]):null,
           section.value==='imports'?h('div',[
-          h('h3','导入记录'),
-          h('p','频道标题供参考，展开可查看实际识别的剧名、季集和文件名称。相同分享与提取码只登记一次；一键重试覆盖全部历史可重试项，不受当前筛选限制。'),
-          h('div',{class:'p115-tg-counts','aria-label':'全部历史状态统计'},historyStates.slice(1).map(key=>h('span',`${label(key)} ${status.value.counts?.[key]||0}`))),
+          details('记录与重试说明',[h('p','展开标题下的识别名称可查看剧名、季集和文件。相同分享与提取码只登记一次；一键重试覆盖全部历史，不受当前筛选限制。')]),
+          h('div',{class:'p115-tg-counts','aria-label':'全部历史状态统计'},historyStates.slice(1).filter(key=>status.value.counts?.[key]>0).map(key=>h('span',`${label(key)} ${status.value.counts[key]}`))),
           h('form',{class:'p115-tg-filters',onSubmit:e=>{e.preventDefault();filterHistory();}},[
             h('label',{class:'p115-tg-field'},[h('span','搜索导入记录'),h('input',{'aria-label':'搜索导入记录',placeholder:'剧名、季集、频道或消息编号',maxlength:100,value:historySearch.value,onInput:e=>historySearch.value=e.target.value})]),
             h('label',{class:'p115-tg-field'},[h('span','记录状态'),h('select',{'aria-label':'记录状态',value:historyState.value,onChange:e=>historyState.value=e.target.value},historyStates.map(key=>h('option',{value:key},key==='ALL'?'全部状态':label(key))))]),
@@ -210,12 +209,12 @@ export default {
             h('thead',[h('tr',['剧集 / 来源','状态','成功 / 失败','时间 / 尝试','操作'].map(text=>h('th',text)))]),
             h('tbody',status.value.items.map(item=>h('tr',{key:item.id},[
               historyNames(item),
-              h('td',[h('span',{class:['p115-tg-badge',`p115-tg-state-${item.state.toLowerCase()}`]},label(item.state)),
+              h('td',{'data-label':'状态'},[h('span',{class:['p115-tg-badge',`p115-tg-state-${item.state.toLowerCase()}`]},label(item.state)),
                 item.state==='RUNNING'?h('small',item.phase==='SCANNING'?`扫描中 · 已发现 ${item.found||0} 个视频`:`已处理 ${item.done+item.failed}${item.total!=null?' / '+item.total:''}`):null,
                 item.error?h('small',label(item.error)):null]),
-              h('td',[`${item.done} / ${item.failed}`,item.total!=null?h('small',`视频总数 ${item.total}`):null,h('small',`升级 ${item.upgraded||0} · 保留 ${item.skipped||0}`)]),
-              h('td',[h('small',`收录 ${dateLabel(item.created_at)}`),h('small',`开始 ${dateLabel(item.started_at)}`),h('small',`结束 ${dateLabel(item.finished_at)}`),h('small',`尝试 ${item.attempts||0} 次`)]),
-              h('td',[item.message_url?h('a',{href:item.message_url,target:'_blank',rel:'noopener noreferrer'},'原消息'):null,
+              h('td',{'data-label':'成功 / 失败'},[h('span',`${item.done} / ${item.failed}`),item.total!=null?h('small',`视频总数 ${item.total}`):null,h('small',`升级 ${item.upgraded||0} · 保留 ${item.skipped||0}`)]),
+              h('td',{'data-label':'时间 / 尝试'},[h('small',`尝试 ${item.attempts||0} 次`),details('时间详情',[h('small',`收录 ${dateLabel(item.created_at)}`),h('small',`开始 ${dateLabel(item.started_at)}`),h('small',`结束 ${dateLabel(item.finished_at)}`)])]),
+              h('td',{'data-label':'操作'},[item.message_url?h('a',{href:item.message_url,target:'_blank',rel:'noopener noreferrer'},'原消息'):null,
                 item.retryable?button('重试',()=>action('telegram_retry',{id:item.id})):null]),
             ]))),
           ])]):h('p',appliedSearch||appliedState!=='ALL'?'没有符合条件的导入记录':'暂无导入记录'),

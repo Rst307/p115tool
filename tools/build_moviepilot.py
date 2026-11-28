@@ -21,6 +21,10 @@ def build():
         assert sha256((ROOT / name).read_bytes()).hexdigest() == digest, name
     def files(directory):
         for path in sorted(directory.rglob('*')):
+            if 'node_modules' in path.parts:
+                continue
+            if directory == ROOT / 'frontend' and path.is_relative_to(directory / 'dist'):
+                continue
             if path.is_symlink(): raise RuntimeError('Refusing symlink in package')
             if not path.is_file() or '__pycache__' in path.parts or path.suffix in ('.pyc', '.pyo'): continue
             yield path
