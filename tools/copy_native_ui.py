@@ -56,7 +56,7 @@ def copy():
             if path.name == 'remoteEntry.js':
                 content = re.sub(r'\["[^\"]+\.css","telegram.css"\]',
                                  json.dumps([*styles, 'telegram.css'], separators=(',', ':')), content)
-            path.write_text(content, encoding='utf-8')
+            path.write_bytes(content.replace('\r\n', '\n').encode('utf-8'))
         payload['telegram-request.js'] = (ROOT / 'frontend/src/host.js').read_bytes()
         for name, output in (('panel.js','telegram-panel.js'), ('config.js','telegram-config.js'),
                              ('navigation.js','telegram-navigation.js'), ('page.js','telegram-page.js'),

@@ -41,8 +41,17 @@ export function withTelegram(Base, name) {
           if(i===0) {
             const header=cloneVNode(node);
             header.dynamicChildren=null;header.patchFlag=0;
-            header.children=[h('div',[
-              h('h2','Telegram 订阅'),
+            header.children=[h('div',{class:'p115-brand'},[
+              h('div',{class:'p115-brand-badge','aria-hidden':'true'},[
+                h('svg',{viewBox:'0 0 24 24',width:20,height:20,fill:'none',stroke:'currentColor','stroke-width':1.9,'stroke-linecap':'round','stroke-linejoin':'round'},[
+                  h('path',{d:'M21 3L3 10.5l7.2 2.4L12.6 20 21 3z'}),
+                  h('path',{d:'M10.2 12.9L21 3'}),
+                ]),
+              ]),
+              h('div',{class:'p115-grow'},[
+                h('h2','Telegram 订阅'),
+                h('div',{class:'p115-brand-sub'},'频道监控 · 115 分享自动导入 · 画质升级'),
+              ]),
             ]),h('button',{type:'button',class:'p115-tg-button',onClick:()=>context.emit('close')},'关闭')];
             return [header];
           }
