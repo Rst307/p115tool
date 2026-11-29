@@ -4,7 +4,7 @@ from contextlib import contextmanager
 import threading
 import time
 import uuid
-from .models import MissingFile, PLUGIN_VERSION, RemoteError, SafetyError, ToolError
+from .models import MissingFile, PLUGIN_VERSION, RemoteError, SafetyError, ShareUnavailable, ToolError
 try:
     from app.log import logger
 except ModuleNotFoundError:
@@ -17,6 +17,8 @@ VERIFIED_COPY_TTL = 15.0
 VERIFIED_COPY_MAX = 256
 RECEIVE_RECOVERY_COOLDOWN = 30
 RECEIVE_VISIBILITY_DELAY = 0.25
+SHARE_UNAVAILABLE_CODE = 4100010
+ABANDONED_COPY_LOOKUP_LIMIT = 2
 
 
 def _err_code(exc):
@@ -169,6 +171,7 @@ class PlaybackManager:
         self.client = storage.client
         self.config = storage.config
         self._verified_copies = OrderedDict()
+        self._unavailable_shares = OrderedDict()
         self._verified_lock = threading.Lock()
 
     @staticmethod
@@ -282,6 +285,54 @@ class PlaybackManager:
             raise SafetyError('Temporary playback code unavailable')
         return actual
 
+    def _verify_recovery_share(self, row):
+        share_code = row['share_code']
+        with self._verified_lock:
+            unavailable = time.monotonic() < self._unavailable_shares.get(share_code, 0)
+            if not unavailable:
+                self._unavailable_shares.pop(share_code, None)
+        if not unavailable:
+            try:
+                return self.storage.verify_share(row)
+            except RemoteError as exc:
+                if _err_code(exc) != SHARE_UNAVAILABLE_CODE or getattr(exc, 'operation', None) != 'share_snap':
+                    raise
+                with self._verified_lock:
+                    self._unavailable_shares[share_code] = time.monotonic() + RECEIVE_RECOVERY_COOLDOWN
+                    if len(self._unavailable_shares) > VERIFIED_COPY_MAX:
+                        self._unavailable_shares.popitem(last=False)
+        error = ShareUnavailable('115 share is unavailable')
+        error.operation = 'share_snap'
+        error.upstream_code = SHARE_UNAVAILABLE_CODE
+        raise error from None
+
+    def _find_abandoned_copy(self, media_id):
+        # Only inspect directories recorded for this resource by prior recovery attempts.
+        row = self.storage.row(media_id)
+        if not row or not row['sha1']:
+            return None
+        archives = self.service.query(
+            "SELECT * FROM abandoned_resource_copies WHERE media_id=? AND folder_cid!='' "
+            "AND stage IN ('RECEIVE_UNKNOWN','RECEIVED') ORDER BY abandoned_at DESC LIMIT ?",
+            (media_id, ABANDONED_COPY_LOOKUP_LIMIT),
+        )
+        for copy in archives:
+            if self.service._stop.is_set():
+                raise InterruptedError()
+            try:
+                contents = self._list_verified_copy_folder(copy)
+                if len(contents) != 1:
+                    continue
+                candidate = contents[0]
+                if copy['file_id'] and candidate.file_id != copy['file_id']:
+                    continue
+                if not matches_copy(candidate, row, copy['folder_cid'], allow_missing_sha1=True):
+                    continue
+                return self._resolve_candidate_detail(candidate, row, copy['folder_cid'], require_stat=True)
+            except ToolError:
+                continue
+        return None
+
     def _resolve_pending_copy(self, media_id, row, copy, recover_unknown, *, fresh_receive, fresh_folder):
         """Verify a RECEIVED or RECEIVE_UNKNOWN copy; return (actual_or_None, new_copy_or_None)."""
         try:
@@ -307,7 +358,7 @@ class PlaybackManager:
                 )
                 if recent['at'] is not None and time.time() - recent['at'] < RECEIVE_RECOVERY_COOLDOWN:
                     raise SafetyError('Temporary recovery cooling down')
-                if self.storage.verify_share(row) != row['share_fid']:
+                if self._verify_recovery_share(row) != row['share_fid']:
                     raise SafetyError('Share mapping changed')
                 # Recheck after share validation, which may take time.
                 try:
@@ -339,7 +390,7 @@ class PlaybackManager:
         except Exception as exc:
             if self.service._stop.is_set():
                 raise InterruptedError() from None
-            if copy['stage'] == 'RECEIVED':
+            if copy['stage'] == 'RECEIVED' or isinstance(exc, ShareUnavailable):
                 if isinstance(exc, ToolError):
                     exc.copy_state = self.storage.copy(media_id)['stage']
                 raise
@@ -598,6 +649,7 @@ class PlaybackManager:
                     return location
                 logger.info(f'115播放流程：媒体={media_id}，步骤=实际源取链后状态变更，转入虚拟副本流程')
 
+        archived = False
         with self.storage._gate.for_media(media_id, timeout=PLAYBACK_RESOURCE_WAIT):
             if self.service._stop.is_set():
                 raise ToolError('Service stopped')
@@ -617,7 +669,18 @@ class PlaybackManager:
                 return self.play_moviepilot_copy(media_id, ua)
             # A selected edition can have its own cleanup and copy checkpoint.
             with self.storage._gate.for_media(media_id, timeout=PLAYBACK_RESOURCE_WAIT):
-                actual = self._cookie_copy_for_playback(media_id)
-                self.extend_lease(media_id)
+                try:
+                    actual = self._cookie_copy_for_playback(media_id)
+                except ShareUnavailable:
+                    actual = self._find_abandoned_copy(media_id)
+                    if actual is None:
+                        raise
+                    archived = True
+                else:
+                    self.extend_lease(media_id)
 
+        if archived:
+            url = self.client.normal_link(actual.pickcode, ua).url
+            logger.info(f'115播放流程：媒体={media_id}，步骤=复用已核实的归档副本')
+            return url
         return self._fetch_cookie_link(media_id, actual, ua)

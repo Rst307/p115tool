@@ -1,10 +1,11 @@
 from __future__ import annotations
 from dataclasses import dataclass
 
-PLUGIN_VERSION = '0.2.80'
+PLUGIN_VERSION = '0.2.81'
 
 class ToolError(RuntimeError): pass
 class SafetyError(ToolError): pass
+class ShareUnavailable(SafetyError): pass
 class RemoteError(ToolError): pass
 class ShareRejected(RemoteError): pass
 class MissingFile(RemoteError): pass

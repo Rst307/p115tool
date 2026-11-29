@@ -3,7 +3,7 @@
     "name": "115 工具箱",
     "description": "实际与虚拟存储、分享临时转存、分类STRM及302播放",
     "labels": "115,STRM,媒体管理",
-    "version": "0.2.80",
+    "version": "0.2.81",
     "system_version": ">=2.15.6,<3",
     "icon": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Frontend/refs/heads/v2/src/assets/images/misc/u115.png",
     "author": "Rst307",
@@ -11,6 +11,7 @@
     "v3": false,
     "release": true,
     "history": {
+      "v0.2.81": "修复虚拟副本恢复时分享返回 4100010 的处理，区分分享不可用并限制复查频率，可只读复用已归档且核实一致的迟到副本",
       "v0.2.80": "修复 Emby 本地代理对多版本和明确转码请求的错误跳转，PlaybackInfo GET 读取超时重试一次，并区分上游超时与其他转发失败",
       "v0.2.79": "全面优化插件原生界面与 Telegram 面板视觉层次：统一亮/深色主题卡片与控件风格、整理/存储新增状态摘要条与分层操作工具栏、配置页折叠分组卡片化并升级吸底毛玻璃保存栏、扫码弹窗补齐深色模式白底二维码托底、优化移动端 390px 布局与导航适配",
       "v0.2.78": "加快虚拟存储重复起播，短时复用已核实的副本身份并按播放器重新取链，限制播放目录读取及同一资源锁的等待时间",

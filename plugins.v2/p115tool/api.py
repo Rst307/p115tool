@@ -34,6 +34,7 @@ SAFETY_REASONS={
     'Share contains no media':'SHARE_MEDIA_NOT_AVAILABLE',
     'Share identity is ambiguous':'SHARE_IDENTITY_NOT_UNIQUE',
     'Share playback validation failed':'SHARE_PLAYBACK_NOT_AVAILABLE',
+    '115 share is unavailable':'SHARE_UNAVAILABLE',
     'Share mapping changed':'SHARE_MAPPING_CHANGED',
     'Recycle file not uniquely verified':'RECYCLE_IDENTITY_NOT_UNIQUE',
     'Recycle purge outcome unconfirmed':'RECYCLE_PURGE_UNCONFIRMED',

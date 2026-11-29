@@ -46,6 +46,7 @@ class CookieVirtualPlaybackTests(unittest.TestCase):
         self.hold_receive = False
         self.hide_fresh_receive_once = False
         self.omit_warm_sha1 = False
+        self.warm_member = None
         self.token = self.service.register(RemoteFile('v_fixture', 'video.mkv', 32, 'A' * 40, '0'), 'video.mkv')
         self.service.query("INSERT INTO resource_storage(media_id,kind,stage,share_code,password,share_fid,own) "
                            "VALUES('v_fixture','VIRTUAL','READY','fixture','abcd','7',0)")
@@ -73,10 +74,13 @@ class CookieVirtualPlaybackTests(unittest.TestCase):
             if request.url.params['cid'] == '90':
                 return Response(200, json={'state': True, 'data': [], 'count': 0, 'path': ancestors})
             if request.url.params['cid'] == '102':
-                member = dict(self.warm_member)
-                if self.omit_warm_sha1:
-                    del member['sha1']
-                return Response(200, json={'state': True, 'data': [member], 'count': 1, 'path': [
+                members = []
+                if self.warm_member is not None:
+                    member = dict(self.warm_member)
+                    if self.omit_warm_sha1:
+                        del member['sha1']
+                    members.append(member)
+                return Response(200, json={'state': True, 'data': members, 'count': len(members), 'path': [
                     *ancestors, {'cid': '102', 'name': 'p115tool-warm'},
                 ]})
             payload = {'state': True, 'data': self.members, 'path': [
@@ -88,6 +92,8 @@ class CookieVirtualPlaybackTests(unittest.TestCase):
                 self.hide_fresh_receive_once = False
                 payload.update(data=[], count=0)
             return Response(200, json=payload)
+        if host_path == ('webapi.115.com', '/share/snap'):
+            return Response(200, json={'state': False, 'errno': 4100010, 'error': 'fixture unavailable share'})
         if host_path == ('webapi.115.com', '/files/add') and request.method == 'POST':
             from urllib.parse import parse_qs
             self.folder_name = parse_qs(request.content.decode())['cname'][0]
@@ -138,6 +144,29 @@ class CookieVirtualPlaybackTests(unittest.TestCase):
         self.assertEqual(self.calls, [('proapi.115.com', '/android/2.0/ufile/files')])
         self.assertEqual([call.kwargs['user_agent'] for call in self.download.call_args_list],
                          ['Emby probe', 'Player fixture', 'Player fixture'])
+
+    def test_sdk_cancelled_share_recovers_only_a_verified_late_archived_copy(self):
+        self.service.query("UPDATE resource_copies SET stage='RECEIVE_UNKNOWN' WHERE media_id='v_fixture'")
+        self.service.query("INSERT INTO abandoned_resource_copies "
+                           "VALUES('fixture-archive','v_fixture','90','p115tool-warm','102','',"
+                           "'RECEIVE_UNKNOWN',0,0,0)")
+        checkpoint = self.service.storage.copy('v_fixture')
+        path = '/play/' + self.token
+        with self.assertLogs('p115tool.api', level='WARNING') as logs:
+            self.assertEqual(self.http.get(path, follow_redirects=False).status_code, 503)
+            self.warm_member = {'fid': '202', 'pid': '102', 'fc': '1', 'fn': 'video.mkv',
+                                'fs': '32', 'sha1': 'B' * 40, 'pc': 'archivepickcode'}
+            self.assertEqual(self.http.get(path, follow_redirects=False).status_code, 503)
+        self.assertTrue(all('原因=SHARE_UNAVAILABLE' in line for line in logs.output))
+        self.download.assert_not_called()
+        self.warm_member['sha1'] = 'A' * 40
+        response = self.http.get(path, follow_redirects=False)
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(response.headers['location'], LINK)
+        self.assertEqual(self.calls.count(('webapi.115.com', '/share/snap')), 1)
+        self.assertEqual(self.calls.count(('webapi.115.com', '/files/get_info')), 1)
+        self.assertFalse(any(path in ('/files/add', '/share/receive', '/files/delete') for _, path in self.calls))
+        self.assertEqual(self.service.storage.copy('v_fixture'), checkpoint)
 
     def test_expired_copy_verification_reads_live_folder_again(self):
         path = '/play/' + self.register_ready_copy()
