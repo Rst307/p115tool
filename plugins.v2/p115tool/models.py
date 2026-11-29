@@ -1,7 +1,7 @@
 from __future__ import annotations
 from dataclasses import dataclass
 
-PLUGIN_VERSION = '0.2.79'
+PLUGIN_VERSION = '0.2.80'
 
 class ToolError(RuntimeError): pass
 class SafetyError(ToolError): pass

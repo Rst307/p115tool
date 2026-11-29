@@ -161,6 +161,94 @@ class EmbyProxyTests(unittest.TestCase):
         self.assertEqual(pb.status_code, 200)
         self.assertEqual(pb.json()['MediaSources'][0]['Path'], lan_url)
 
+    def test_playback_info_get_retries_one_upstream_read_timeout(self):
+        service = FakeService()
+        requests = []
+        payload = {'PlaySessionId': 'from-emby', 'MediaSources': []}
+
+        def handler(request):
+            requests.append(request)
+            if len(requests) == 1:
+                raise httpx.ReadTimeout('fixture timeout', request=request)
+            return httpx.Response(200, json=payload)
+
+        upstream = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        with TestClient(build_proxy_app(service, 'http://emby.test', upstream_client=upstream)) as client:
+            response = client.get('/emby/Items/42/PlaybackInfo?UserId=fixture', headers={'X-Emby-Token': 'fixture-auth'})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), payload)
+        self.assertEqual([(r.method, r.url.params['UserId'], r.headers['X-Emby-Token']) for r in requests],
+                         [('GET', 'fixture', 'fixture-auth')] * 2)
+        self.assertLessEqual(requests[1].extensions['timeout']['read'], 5)
+        self.assertEqual(service.calls, [])
+
+    def test_persistent_playback_info_timeout_is_504_with_bounded_retries(self):
+        service = FakeService()
+        requests = []
+        auth = 'fixture-private-emby-auth'
+
+        def handler(request):
+            requests.append(request.method)
+            raise httpx.ReadTimeout(auth, request=request)
+
+        upstream = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        with TestClient(build_proxy_app(service, 'http://emby.test', upstream_client=upstream)) as client:
+            for method, expected in (('POST', ['POST']), ('GET', ['GET', 'GET'])):
+                with self.subTest(method=method), self.assertLogs('p115tool.emby_proxy', level='WARNING') as logs:
+                    requests.clear()
+                    response = client.request(method, '/emby/Items/42/PlaybackInfo', headers={'X-Emby-Token': auth})
+                    self.assertEqual(response.status_code, 504)
+                    self.assertEqual(requests, expected)
+                    self.assertIn('ReadTimeout', logs.output[0])
+                    self.assertIn('耗时=', logs.output[0])
+                    self.assertNotIn(auth, logs.output[0] + response.text)
+
+    def test_explicit_local_version_does_not_use_another_sources_115_link(self):
+        service = FakeService()
+        lan_url = f'http://moviepilot.test/api/v1/plugin/P115Tool/play/{TOKEN}'
+        payload = {'Path': lan_url, 'MediaSources': [
+            {'Id': 'cloud', 'Path': lan_url}, {'Id': 'local', 'Path': '/movies/local.mkv'},
+        ]}
+
+        def handler(request):
+            if request.url.path in ('/emby/Items/42/PlaybackInfo', '/emby/Items/42'):
+                return httpx.Response(200, json=payload)
+            return httpx.Response(200, content=b'local-video')
+
+        upstream = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        with TestClient(build_proxy_app(service, 'http://emby.test', upstream_client=upstream)) as client:
+            for when in ('before-playback-info', 'after-playback-info'):
+                with self.subTest(when=when):
+                    local = client.get('/emby/Videos/42/stream?MediaSourceId=local',
+                                       headers={'X-Emby-Token': 'fixture-auth'}, follow_redirects=False)
+                    self.assertEqual(local.status_code, 200)
+                    self.assertEqual(local.content, b'local-video')
+                    self.assertEqual(service.calls, [])
+                client.get('/emby/Items/42/PlaybackInfo')
+            unspecified = client.get('/emby/Videos/42/stream', follow_redirects=False)
+            cloud = client.get('/emby/Videos/42/stream?MEDIASOURCEID=cloud&Static=true', follow_redirects=False)
+        self.assertEqual(unspecified.status_code, 200)
+        self.assertEqual(cloud.status_code, 302)
+        self.assertEqual(cloud.headers['location'], DIRECT_LINK)
+        self.assertEqual(len(service.calls), 1)
+
+    def test_explicit_transcoding_request_is_forwarded_to_emby(self):
+        service = FakeService()
+        lan_url = f'http://moviepilot.test/api/v1/plugin/P115Tool/play/{TOKEN}'
+
+        def handler(request):
+            if request.url.path.endswith('/PlaybackInfo'):
+                return httpx.Response(200, json={'MediaSources': [{'Id': 'cloud', 'Path': lan_url}]})
+            return httpx.Response(200, content=b'emby-transcode')
+
+        upstream = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        with TestClient(build_proxy_app(service, 'http://emby.test', upstream_client=upstream)) as client:
+            client.get('/emby/Items/42/PlaybackInfo')
+            response = client.get('/emby/Videos/42/stream.mp4?MediaSourceId=cloud&Static=false', follow_redirects=False)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.content, b'emby-transcode')
+        self.assertEqual(service.calls, [])
+
     def test_overlapping_stream_head_and_get_share_one_link_lookup(self):
         self.assert_overlapping_stream_lookups('session-a', expected_calls=1)
 

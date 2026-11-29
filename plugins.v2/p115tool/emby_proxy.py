@@ -33,6 +33,7 @@ PLAYBACK_INFO_RE = re.compile(r'^(?:/emby)?/Items/([^/]+)/PlaybackInfo$', re.IGN
 STREAM_RE = re.compile(r'^(?:/emby)?/Videos/([^/]+)/(?:stream(?:\.[^/]+)?|original(?:\.[^/]+)?)$', re.IGNORECASE)
 SOURCE_CACHE_TTL = 1800.0
 SOURCE_CACHE_MAX = 2048
+PLAYBACK_LOOKUP_TIMEOUT = 5.0
 
 
 def extract_plugin_token(path_value, playback_prefix):
@@ -58,35 +59,45 @@ def build_proxy_app(service, emby_url, direct_path=False, upstream_client=None):
     """Build the Starlette ASGI app for local Emby 302 proxying."""
     base_url = emby_url.rstrip('/')
     playback_prefix = service.config.playback_prefix
-    source_tokens = {}      # (item_id, media_source_id) -> (token, expires_at)
-    item_tokens = {}        # item_id -> (token, expires_at)
+    source_tokens = {}      # (item_id, media_source_id or '') -> (token, expires_at)
 
     def remember_token(item_id, media_source_id, token):
         now = time.monotonic()
-        exp = now + SOURCE_CACHE_TTL
-        if len(source_tokens) >= SOURCE_CACHE_MAX:
+        key = (item_id, media_source_id)
+        if not token:
+            source_tokens.pop(key, None)
+            return
+        if len(source_tokens) >= SOURCE_CACHE_MAX and key not in source_tokens:
             for k in [k for k, v in source_tokens.items() if now >= v[1]]:
                 source_tokens.pop(k, None)
             if len(source_tokens) >= SOURCE_CACHE_MAX:
                 oldest = min(source_tokens.items(), key=lambda item: item[1][1])[0]
                 source_tokens.pop(oldest, None)
-        if media_source_id:
-            source_tokens[(str(item_id), str(media_source_id))] = (token, exp)
-        if len(item_tokens) >= SOURCE_CACHE_MAX:
-            for k in [k for k, v in item_tokens.items() if now >= v[1]]:
-                item_tokens.pop(k, None)
-        item_tokens[str(item_id)] = (token, exp)
+        source_tokens[key] = (token, now + SOURCE_CACHE_TTL)
 
     def lookup_token(item_id, media_source_id):
-        now = time.monotonic()
-        if media_source_id:
-            entry = source_tokens.get((str(item_id), str(media_source_id)))
-            if entry and now < entry[1]:
-                return entry[0]
-        entry = item_tokens.get(str(item_id))
-        if entry and now < entry[1]:
+        entry = source_tokens.get((item_id, media_source_id))
+        if entry and time.monotonic() < entry[1]:
             return entry[0]
         return None
+
+    def remember_sources(item_id, sources, *, allow_default=True):
+        tokens = {}
+        default = None
+        for source in sources:
+            if not isinstance(source, dict):
+                continue
+            source_id = str(source.get('Id') or '')
+            token = extract_plugin_token(source.get('Path'), playback_prefix)
+            if source_id:
+                remember_token(item_id, source_id, token)
+                tokens[source_id] = token
+            if len(sources) == 1:
+                default = token
+        if allow_default:
+            remember_token(item_id, '', default)
+            tokens[''] = default
+        return tokens
 
     async def resolve_upstream_item_token(client, item_id, media_source_id, request):
         """Fallback lookup against local Emby when a client hits /Videos/.../stream directly."""
@@ -104,27 +115,20 @@ def build_proxy_app(service, emby_url, direct_path=False, upstream_client=None):
         if 'api_key' not in params and not auth_headers:
             return None
         try:
-            resp = await client.get(f'{base_url}/emby/Items/{item_id}', params=params, headers=auth_headers)
+            resp = await client.get(f'{base_url}/emby/Items/{item_id}', params=params, headers=auth_headers,
+                                    timeout=PLAYBACK_LOOKUP_TIMEOUT)
             if resp.status_code != 200:
                 return None
             data = resp.json()
-        except Exception:
+        except (httpx.HTTPError, ValueError):
             return None
         sources = data.get('MediaSources') if isinstance(data, dict) else None
-        if isinstance(sources, list):
-            for src in sources:
-                if not isinstance(src, dict):
-                    continue
-                tok = extract_plugin_token(src.get('Path'), playback_prefix)
-                if tok:
-                    src_id = src.get('Id')
-                    remember_token(item_id, src_id, tok)
-                    if not media_source_id or str(src_id) == str(media_source_id):
-                        return tok
-        if isinstance(data, dict):
+        if isinstance(sources, list) and sources:
+            return remember_sources(item_id, sources).get(media_source_id)
+        if not media_source_id and isinstance(data, dict):
             tok = extract_plugin_token(data.get('Path'), playback_prefix)
             if tok:
-                remember_token(item_id, media_source_id, tok)
+                remember_token(item_id, '', tok)
                 return tok
         return None
 
@@ -135,9 +139,15 @@ def build_proxy_app(service, emby_url, direct_path=False, upstream_client=None):
         req_headers = _filter_headers(request.headers, extra_drop=('accept-encoding',))
         req_headers.append(('accept-encoding', 'identity'))
         body = await request.body()
-        upstream = await client.request(
-            request.method, target_url, headers=req_headers, content=body,
-        )
+        try:
+            upstream = await client.request(request.method, target_url, headers=req_headers, content=body)
+        except httpx.ReadTimeout:
+            if request.method != 'GET':
+                raise
+            # POST can open a stream. Retry only the read-only PlaybackInfo GET.
+            logger.info(f'[v{PLUGIN_VERSION}] 115 Emby本地代理：PlaybackInfo GET 读取超时，重试一次')
+            upstream = await client.request('GET', target_url, headers=req_headers, content=body,
+                                            timeout=PLAYBACK_LOOKUP_TIMEOUT)
         content_type = upstream.headers.get('content-type', '')
         if upstream.status_code != 200 or 'json' not in content_type.lower():
             resp_headers = _filter_headers(upstream.headers, extra_drop=('content-encoding',))
@@ -151,13 +161,15 @@ def build_proxy_app(service, emby_url, direct_path=False, upstream_client=None):
 
         sources = payload.get('MediaSources') if isinstance(payload, dict) else None
         if isinstance(sources, list):
-            for src in sources:
-                if not isinstance(src, dict):
-                    continue
-                token = extract_plugin_token(src.get('Path'), playback_prefix)
-                if not token:
-                    continue
-                remember_token(item_id, src.get('Id'), token)
+            selected = any(key.lower() == 'mediasourceid' and value for key, value in request.query_params.multi_items())
+            if body and not selected:
+                try:
+                    options = json.loads(body)
+                except ValueError:
+                    options = None
+                selected = not isinstance(options, dict) or any(
+                    key.lower() == 'mediasourceid' and value for key, value in options.items())
+            remember_sources(item_id, sources, allow_default=not selected)
 
         resp_headers = dict(_filter_headers(upstream.headers, extra_drop=('content-encoding', 'content-length')))
         resp_headers['content-type'] = 'application/json; charset=utf-8'
@@ -165,11 +177,12 @@ def build_proxy_app(service, emby_url, direct_path=False, upstream_client=None):
         return Response(content=encoded, status_code=upstream.status_code, headers=resp_headers)
 
     async def handle_stream(request: Request, client: httpx.AsyncClient, item_id: str):
-        media_source_id = (
-            request.query_params.get('MediaSourceId')
-            or request.query_params.get('mediaSourceId')
-            or ''
-        )
+        params = request.query_params.multi_items()
+        sources = {value for key, value in params if key.lower() == 'mediasourceid'}
+        non_static = any(key.lower() == 'static' and value.lower() in ('false', '0') for key, value in params)
+        if len(sources) > 1 or non_static:
+            return await forward_streaming(request, client)
+        media_source_id = next(iter(sources), '')
         token = lookup_token(item_id, media_source_id)
         if not token:
             token = await resolve_upstream_item_token(client, item_id, media_source_id, request)
@@ -219,11 +232,19 @@ def build_proxy_app(service, emby_url, direct_path=False, upstream_client=None):
         path = request.url.path
         pb_match = PLAYBACK_INFO_RE.match(path)
         if pb_match and request.method in ('GET', 'POST'):
+            started = time.monotonic()
             try:
                 return await handle_playback_info(request, client, pb_match.group(1))
             except httpx.HTTPError as exc:
-                logger.warning(f'115 Emby本地代理：PlaybackInfo转发Emby失败，异常={type(exc).__name__}')
-                return Response(status_code=502, content='Emby upstream unavailable')
+                timed_out = isinstance(exc, httpx.TimeoutException)
+                status = 504 if timed_out else 502
+                elapsed = (time.monotonic() - started) * 1000
+                logger.warning(
+                    f'[v{PLUGIN_VERSION}] 115 Emby本地代理：PlaybackInfo转发失败，'
+                    f'方法={request.method}，状态={status}，耗时={elapsed:.0f}ms，异常={type(exc).__name__}'
+                )
+                return Response(status_code=status,
+                                content='Emby upstream timed out' if timed_out else 'Emby upstream unavailable')
         stream_match = STREAM_RE.match(path)
         if stream_match and request.method in ('GET', 'HEAD'):
             try:

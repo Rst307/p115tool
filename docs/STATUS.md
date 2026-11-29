@@ -1,6 +1,14 @@
 # 当前插件范围与验证
 
-更新时间：2026-11-29（Asia/Shanghai），版本0.2.79。
+更新时间：2026-11-29（Asia/Shanghai），版本0.2.80。
+
+## 0.2.80 修复 Emby 部分版本和转码请求无法播放
+
+- 本地代理收到 `MediaSourceId` 时，只为对应源返回 115 直链。指定版本没有 115 映射、多版本条目未指定可确定的来源，或明确设置 `Static=false` 时，将视频请求交回 Emby。[Emby 播放源](https://dev.emby.media/doc/restapi/Playback-Guidelines.html) · [视频流接口](https://dev.emby.media/doc/restapi/Video-Streaming.html)
+- `PlaybackInfo` GET 收到 `ReadTimeout` 后，用 5 秒的 HTTP 超时参数原样重试一次。POST 可能打开媒体流，超时后交由客户端决定是否重新请求。代理用 504 标记上游超时，记录方法、耗时和异常类型。成功响应沿用 Emby 的媒体源和会话信息。[Emby PlaybackInfo POST](https://dev.emby.media/reference/RestAPI/MediaInfoService/postItemsByIdPlaybackinfo.html)
+- 用户提供的日志中，部分 115 请求已返回 302，Emby `PlaybackInfo` 仍有 `ReadTimeout`。服务器针对这些条目的探测和 CDN 读取情况仍需在实际 Emby 日志中核实。
+
+验证：Emby 代理、播放并发与原生安装包共 50 项离线回归通过。覆盖多版本、显式转码、单次 GET 读取超时、持续超时及日志脱敏。原生和仓库 ZIP 已逐文件校验。
 
 ## 0.2.79 优化插件界面视觉与交互体验
 
