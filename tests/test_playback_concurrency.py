@@ -14,7 +14,7 @@ from httpx import ASGITransport, AsyncClient, Client, MockTransport, ReadTimeout
 from p115tool.api import routes
 from p115tool.client import P115ClientManager
 from p115tool.config import Config
-from p115tool.models import DownloadLink, RemoteFile
+from p115tool.models import DownloadLink, MissingFile, RemoteFile
 from p115tool.service import Service
 
 
@@ -128,6 +128,68 @@ class CookieVirtualPlaybackTests(unittest.TestCase):
             finally:
                 self.release_receive.set()
             self.assertEqual(cold.result(2).status_code, 302)
+
+    def test_emby_probe_and_player_reuse_verified_copy_but_get_fresh_links(self):
+        ready_token = self.register_ready_copy()
+        path = '/play/' + ready_token
+        for user_agent in ('Emby probe', 'Player fixture', 'Player fixture'):
+            response = self.http.get(path, headers={'User-Agent': user_agent}, follow_redirects=False)
+            self.assertEqual(response.status_code, 302, self.calls)
+        self.assertEqual(self.calls, [('proapi.115.com', '/android/2.0/ufile/files')])
+        self.assertEqual([call.kwargs['user_agent'] for call in self.download.call_args_list],
+                         ['Emby probe', 'Player fixture', 'Player fixture'])
+
+    def test_expired_copy_verification_reads_live_folder_again(self):
+        path = '/play/' + self.register_ready_copy()
+        with patch('p115tool.playback.VERIFIED_COPY_TTL', 0):
+            self.assertEqual(self.http.get(path, follow_redirects=False).status_code, 302)
+        self.warm_member['sha1'] = 'C' * 40
+        self.assertEqual(self.http.get(path, follow_redirects=False).status_code, 503)
+        self.assertEqual(self.calls.count(('proapi.115.com', '/android/2.0/ufile/files')), 2)
+        self.download.assert_called_once()
+
+    def test_changed_copy_checkpoint_blocks_cached_verification(self):
+        path = '/play/' + self.register_ready_copy()
+        self.assertEqual(self.http.get(path, follow_redirects=False).status_code, 302)
+        self.service.query("UPDATE resource_copies SET stage='DELETE_UNKNOWN' WHERE media_id='v_warm'")
+        self.assertEqual(self.http.get(path, follow_redirects=False).status_code, 503)
+        self.assertEqual(self.calls, [('proapi.115.com', '/android/2.0/ufile/files')])
+        self.download.assert_called_once()
+
+    def test_cached_copy_link_failure_rechecks_live_folder(self):
+        path = '/play/' + self.register_ready_copy()
+        self.assertEqual(self.http.get(path, follow_redirects=False).status_code, 302)
+        self.warm_member['sha1'] = 'C' * 40
+        with patch.object(self.service.storage.client, 'normal_link', side_effect=MissingFile('fixture')) as link:
+            self.assertEqual(self.http.get(path, follow_redirects=False).status_code, 503)
+            link.assert_called_once()
+        self.assertEqual(self.calls.count(('proapi.115.com', '/android/2.0/ufile/files')), 2)
+
+    def test_playback_copy_listing_uses_a_shorter_timeout_than_general_115_reads(self):
+        ready_token = self.register_ready_copy()
+        observed = []
+
+        def request_115(request):
+            observed.append(request.extensions['timeout'])
+            raise ReadTimeout('Simulated playback directory timeout', request=request)
+
+        self.service.storage.client._http._transport.handler = request_115
+        response = self.http.get('/play/' + ready_token, follow_redirects=False)
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(len(observed), 1)
+        self.assertLessEqual(max(observed[0].values()), 5)
+        self.assertEqual(self.service.storage.copy('v_warm')['stage'], 'READY')
+        self.download.assert_not_called()
+
+    def test_same_resource_lock_has_a_bounded_playback_wait(self):
+        ready_token = self.register_ready_copy()
+        with patch('p115tool.playback.PLAYBACK_RESOURCE_WAIT', 0.02):
+            with ThreadPoolExecutor(max_workers=1) as pool, self.service.storage._gate.for_media('v_warm'):
+                blocked = pool.submit(self.http.get, '/play/' + ready_token, follow_redirects=False)
+                completed, _ = wait([blocked], timeout=0.5)
+                if blocked in completed:
+                    self.assertEqual(blocked.result().status_code, 503)
+            self.assertIn(blocked, completed, 'Playback stayed queued behind an occupied resource lock')
 
     def test_cold_playback_rechecks_visibility_without_receiving_twice(self):
         self.hide_fresh_receive_once = True

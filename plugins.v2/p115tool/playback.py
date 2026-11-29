@@ -1,4 +1,5 @@
 """Efficient 302 playback orchestration, per-resource locking, and virtual copy resolution."""
+from collections import OrderedDict
 from contextlib import contextmanager
 import threading
 import time
@@ -11,6 +12,9 @@ except ModuleNotFoundError:
     logger = logging.getLogger('p115tool.playback')
 
 PLAYBACK_GUARD = 24 * 3600
+PLAYBACK_RESOURCE_WAIT = 8.0
+VERIFIED_COPY_TTL = 15.0
+VERIFIED_COPY_MAX = 256
 RECEIVE_RECOVERY_COOLDOWN = 30
 RECEIVE_VISIBILITY_DELAY = 0.25
 
@@ -111,7 +115,7 @@ class StorageGate:
                         self._cond.notify_all()
 
     @contextmanager
-    def for_media(self, media_id):
+    def for_media(self, media_id, *, timeout=None):
         with self.shared(media_id=media_id):
             with self._media_meta:
                 entry = self._media_locks.get(media_id)
@@ -123,11 +127,14 @@ class StorageGate:
                     entry[1] += 1
             acquired = False
             try:
-                if not lock.acquire(timeout=2.0):
+                warn_after = 2.0 if timeout is None else min(2.0, timeout)
+                acquired = lock.acquire(timeout=warn_after)
+                if not acquired:
                     owner = self._media_owners.get(media_id, 'unknown')
                     logger.warning(f'115播放等待资源锁：媒体={media_id}，当前占用线程={owner}')
-                    lock.acquire()
-                acquired = True
+                    acquired = lock.acquire(timeout=-1 if timeout is None else timeout - warn_after)
+                    if not acquired:
+                        raise ToolError('Playback resource is busy')
                 prev_owner = self._media_owners.get(media_id)
                 self._media_owners[media_id] = threading.current_thread().name
                 try:
@@ -161,6 +168,39 @@ class PlaybackManager:
         self.service = storage.service
         self.client = storage.client
         self.config = storage.config
+        self._verified_copies = OrderedDict()
+        self._verified_lock = threading.Lock()
+
+    @staticmethod
+    def _ready_copy_identity(copy):
+        if copy and copy['stage'] == 'READY':
+            return (copy['root_cid'], copy['folder_cid'], copy['folder_name'], copy['file_id'], copy['received_at'])
+        return None
+
+    def _cookie_copy_for_playback(self, media_id):
+        # The caller holds this resource's gate through validation and lease extension.
+        copy = self.storage.copy(media_id)
+        identity = self._ready_copy_identity(copy)
+        with self._verified_lock:
+            cached = self._verified_copies.get(media_id)
+        if cached:
+            expires, verified_identity, actual = cached
+            if identity == verified_identity and time.monotonic() < expires:
+                row = self.storage.row(media_id)
+                if row and row['kind'] == 'VIRTUAL' and row['share_fid'] and matches_copy(actual, row, copy['folder_cid']):
+                    logger.info(f'115播放流程：媒体={media_id}，步骤=复用近期副本核实结果')
+                    return actual
+            with self._verified_lock:
+                self._verified_copies.pop(media_id, None)
+
+        actual = self.storage.ensure_copy(media_id)
+        # Give freshly transferred or replaced copies a live check on the next play.
+        if identity and self._ready_copy_identity(self.storage.copy(media_id)) == identity:
+            with self._verified_lock:
+                self._verified_copies[media_id] = (time.monotonic() + VERIFIED_COPY_TTL, identity, actual)
+                if len(self._verified_copies) > VERIFIED_COPY_MAX:
+                    self._verified_copies.popitem(last=False)
+        return actual
 
     def _list_verified_copy_folder(self, copy, *, already_verified=False):
         """List copy folder and verify its identity in one listing when supported."""
@@ -514,9 +554,11 @@ class PlaybackManager:
             return url
         except RemoteError as exc:
             logger.info(f'115播放流程：媒体={media_id}，步骤=副本取链失败触发复核恢复，类型={type(exc).__name__}，上游错误码={_err_code(exc)}')
+            with self._verified_lock:
+                self._verified_copies.pop(media_id, None)
             # A copy may disappear between validation and link lookup. Recheck
             # live membership before one bounded recovery attempt.
-            with self.storage._gate.for_media(media_id):
+            with self.storage._gate.for_media(media_id, timeout=PLAYBACK_RESOURCE_WAIT):
                 restored = self.storage.ensure_copy(media_id, recover_unknown=False)
                 if restored.file_id == actual.file_id:
                     if isinstance(exc, MissingFile):
@@ -556,7 +598,7 @@ class PlaybackManager:
                     return location
                 logger.info(f'115播放流程：媒体={media_id}，步骤=实际源取链后状态变更，转入虚拟副本流程')
 
-        with self.storage._gate.for_media(media_id):
+        with self.storage._gate.for_media(media_id, timeout=PLAYBACK_RESOURCE_WAIT):
             if self.service._stop.is_set():
                 raise ToolError('Service stopped')
             if not native:
@@ -573,7 +615,9 @@ class PlaybackManager:
                 return url
             if native:
                 return self.play_moviepilot_copy(media_id, ua)
-            actual = self.storage.ensure_copy(media_id)
-            self.extend_lease(media_id)
+            # A selected edition can have its own cleanup and copy checkpoint.
+            with self.storage._gate.for_media(media_id, timeout=PLAYBACK_RESOURCE_WAIT):
+                actual = self._cookie_copy_for_playback(media_id)
+                self.extend_lease(media_id)
 
         return self._fetch_cookie_link(media_id, actual, ua)

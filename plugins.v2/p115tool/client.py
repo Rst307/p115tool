@@ -32,6 +32,7 @@ COOKIE_RENEWAL_COOLDOWN = 1800
 COOKIE_DOWNLOAD_SLOTS = 4
 COOKIE_COPY_READ_SLOTS = 4
 COOKIE_PLAYBACK_WAIT = 2.0
+COOKIE_COPY_LIST_TIMEOUT = 5.0
 QR_PRIMARY = ('qandroid', 'M1')
 QR_BACKUP = ('alipaymini', 'R2')
 
@@ -144,7 +145,7 @@ class P115ClientManager:
                        raise_for_status=True, parse=None, async_=False, **extra):
         import httpx
         t = float(timeout) if timeout else float(self.config.request_timeout)
-        req_timeout = httpx.Timeout(connect=min(8.0, t), read=t, write=10.0, pool=10.0)
+        req_timeout = httpx.Timeout(connect=min(8.0, t), read=t, write=min(10.0, t), pool=min(10.0, t))
         req_headers = dict(headers or {})
         if cookies and not any(k.lower() == 'cookie' for k in req_headers):
             if isinstance(cookies, dict):
@@ -480,7 +481,7 @@ class P115ClientManager:
                 sdk = self._client()
                 if self._use_httpx_transport(sdk):
                     call_kwargs.setdefault('request', self._httpx_request)
-                call_kwargs['timeout'] = self.config.request_timeout
+                call_kwargs.setdefault('timeout', self.config.request_timeout)
                 if method == 'download_url' and call_kwargs.get('app') == 'chrome':
                     result = self._cookie_download(sdk, *args, **call_kwargs)
                 else:
@@ -557,6 +558,8 @@ class P115ClientManager:
         payload = {'cid': cid, 'offset': offset, 'limit': limit, 'cur': 1, 'show_dir': 1}
         if method == 'fs_files_app':
             payload['record_open_time'] = 0
+            timeout = min(COOKIE_COPY_LIST_TIMEOUT, self.config.request_timeout)
+            return check_response(self.call(method, payload, timeout=timeout))
         return check_response(self.call(method, payload))
 
     def list_verified_folder(self, cid, expected_parent, expected_name):

@@ -33,7 +33,7 @@
     "frontend/telegram/panel.js": "ef30df4d6fbf27dcca30edd2df000736361c6487ff407040620bc760838127f6",
     "frontend/telegram/remoteEntry.js": "a62e2a812dcf6106620c98de94d1a5959783ccd5b0dc05f181200e12d003bb7d",
     "frontend/telegram/telegram.css": "b33d6fd3d44a5c2a4c8f0adc52f855ea9ff4ea87e2b766bb9463160506281399",
-    "tools/copy_native_ui.py": "cd364d6cc057fdea12610fc2cead9c2ea8fc27287c7204c913a2492278793868",
+    "tools/copy_native_ui.py": "7ce89f8f4fd647605354e0b78939e7a5a68db68cf5471fe68055ab155d2843a5",
     "tools/build_telegram_ui.py": "120397733054aa556dd3a7087aa3114640981f843a17f9f80d3ea67f86c401a9"
   }
 }

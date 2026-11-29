@@ -9,7 +9,10 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def copy():
     source = ROOT / 'frontend/dist/assets'
-    target = ROOT / 'plugins.v2/p115tool/dist/assets'
+    plugin = ROOT / 'plugins.v2/p115tool'
+    if not plugin.is_dir():
+        plugin = ROOT / 'p115tool'
+    target = plugin / 'dist/assets'
     entry = source / 'remoteEntry.js'
     if not entry.is_file():
         raise ValueError('Build the frontend first')
@@ -73,7 +76,7 @@ def copy():
     sources += [ROOT / 'tools/copy_native_ui.py', ROOT / 'tools/build_telegram_ui.py']
     manifest = {'files': {name: hashlib.sha256(content).hexdigest() for name, content in sorted(payload.items())},
                 'sources': {path.relative_to(ROOT).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest() for path in sources}}
-    (ROOT / 'plugins.v2/p115tool/dist/manifest.json').write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
+    (plugin / 'dist/manifest.json').write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
     print(f'Copied {len(payload)} federation assets')
 
 
