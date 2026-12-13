@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 import asyncio
+from collections import OrderedDict
 import json
 import re
 import threading
@@ -16,7 +17,7 @@ from starlette.requests import Request
 from starlette.responses import Response, StreamingResponse
 from starlette.routing import Route
 
-from .api import PlaybackResolver, TOKEN_RE
+from .api import PlaybackResolver, TOKEN_RE, _playback_scope
 from .models import PLUGIN_VERSION
 
 try:
@@ -34,6 +35,65 @@ STREAM_RE = re.compile(r'^(?:/emby)?/Videos/([^/]+)/(?:stream(?:\.[^/]+)?|origin
 SOURCE_CACHE_TTL = 1800.0
 SOURCE_CACHE_MAX = 2048
 PLAYBACK_LOOKUP_TIMEOUT = 5.0
+PROGRESS_RE = re.compile(r'^(?:/emby)?/Sessions/Playing/Progress/?$', re.IGNORECASE)
+
+
+class EpisodeProgress:
+    """Bind progress to the exact source and duration returned by Emby."""
+
+    def __init__(self, service):
+        self.service = service
+        self.sessions = OrderedDict()
+
+    def remember(self, item_id, payload, tokens):
+        session = payload.get('PlaySessionId')
+        if not isinstance(session, str) or not 0 < len(session) <= 256:
+            return
+        key = (item_id, session)
+        self.sessions.pop(key, None)
+        sources = payload['MediaSources']
+        if not 1 <= len(sources) <= 64:
+            return
+        entries = {}
+        for source in sources:
+            if not isinstance(source, dict):
+                return
+            source_id = str(source.get('Id') or '')
+            if source_id in entries or (not source_id and len(sources) > 1):
+                return
+            entries[source_id] = (tokens.get(source_id), source.get('RunTimeTicks'))
+        if len(sources) == 1 and tokens.get(''):
+            entries[''] = next(iter(entries.values()))
+        self.sessions[key] = (time.monotonic() + 6 * 3600, entries)
+        if len(self.sessions) > 256:
+            self.sessions.popitem(last=False)
+
+    def report(self, body):
+        if len(body) > 65536:
+            return
+        try:
+            data = json.loads(body)
+        except (ValueError, RecursionError):
+            return
+        if not isinstance(data, dict) or data.get('IsPaused', False) is not False:
+            return
+        session = data.get('PlaySessionId')
+        if not isinstance(session, str) or data.get('PlayMethod') == 'Transcode':
+            return
+        key = (str(data.get('ItemId')), session)
+        record = self.sessions.get(key)
+        if not record:
+            return
+        expires, entries = record
+        if time.monotonic() >= expires:
+            self.sessions.pop(key)
+            return
+        token, duration = entries.get(str(data.get('MediaSourceId') or ''), (None, None))
+        position = data.get('PositionTicks')
+        if (token and type(duration) is int and type(position) is int and duration > 0
+                and duration * 4 <= position * 5 <= duration * 5):
+            if self.service.prefetch_next(token):
+                self.sessions.pop(key, None)
 
 
 def extract_plugin_token(path_value, playback_prefix):
@@ -60,6 +120,9 @@ def build_proxy_app(service, emby_url, direct_path=False, upstream_client=None):
     base_url = emby_url.rstrip('/')
     playback_prefix = service.config.playback_prefix
     source_tokens = {}      # (item_id, media_source_id or '') -> (token, expires_at)
+    pending_lookups = {}
+    progress = (EpisodeProgress(service) if service.config.emby_prefetch_next
+                and not service.config.use_moviepilot_auth and service.config.temp_cid else None)
 
     def remember_token(item_id, media_source_id, token):
         now = time.monotonic()
@@ -114,6 +177,17 @@ def build_proxy_app(service, emby_url, direct_path=False, upstream_client=None):
                 break
         if 'api_key' not in params and not auth_headers:
             return None
+        # Only coalesce simultaneous reads with the same credentials and player scope.
+        key = (item_id, media_source_id, _playback_scope(request),
+               tuple(params.items()), tuple(auth_headers.items()))
+        task = pending_lookups.get(key)
+        if task is None:
+            task = asyncio.create_task(fetch_item_token(client, item_id, media_source_id, params, auth_headers))
+            pending_lookups[key] = task
+            task.add_done_callback(lambda finished: pending_lookups.pop(key, None))
+        return await asyncio.shield(task)
+
+    async def fetch_item_token(client, item_id, media_source_id, params, auth_headers):
         try:
             resp = await client.get(f'{base_url}/emby/Items/{item_id}', params=params, headers=auth_headers,
                                     timeout=PLAYBACK_LOOKUP_TIMEOUT)
@@ -169,14 +243,16 @@ def build_proxy_app(service, emby_url, direct_path=False, upstream_client=None):
                     options = None
                 selected = not isinstance(options, dict) or any(
                     key.lower() == 'mediasourceid' and value for key, value in options.items())
-            remember_sources(item_id, sources, allow_default=not selected)
+            tokens = remember_sources(item_id, sources, allow_default=not selected)
+            if progress:
+                progress.remember(item_id, payload, tokens)
 
         resp_headers = dict(_filter_headers(upstream.headers, extra_drop=('content-encoding', 'content-length')))
         resp_headers['content-type'] = 'application/json; charset=utf-8'
-        encoded = json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
-        return Response(content=encoded, status_code=upstream.status_code, headers=resp_headers)
+        return Response(content=upstream.content, status_code=upstream.status_code, headers=resp_headers)
 
     async def handle_stream(request: Request, client: httpx.AsyncClient, item_id: str):
+        started = time.monotonic()
         params = request.query_params.multi_items()
         sources = {value for key, value in params if key.lower() == 'mediasourceid'}
         non_static = any(key.lower() == 'static' and value.lower() in ('false', '0') for key, value in params)
@@ -188,6 +264,7 @@ def build_proxy_app(service, emby_url, direct_path=False, upstream_client=None):
             token = await resolve_upstream_item_token(client, item_id, media_source_id, request)
         if not token:
             return await forward_streaming(request, client)
+        lookup_ms = (time.monotonic() - started) * 1000
         ua = request.headers.get('user-agent', '')
         if len(ua) > 1024 or any(ord(c) < 32 for c in ua):
             return Response(status_code=400, content='Invalid request')
@@ -195,14 +272,17 @@ def build_proxy_app(service, emby_url, direct_path=False, upstream_client=None):
         if status != 302:
             logger.warning(f'[v{PLUGIN_VERSION}] 115 Emby本地代理：stream 302取链失败，回退至Emby上游')
             return await forward_streaming(request, client)
-        logger.info(f'[v{PLUGIN_VERSION}] 115 Emby本地代理：stream 302直链返回，耗时={elapsed:.1f}ms')
+        total = (time.monotonic() - started) * 1000
+        logger.info(f'[v{PLUGIN_VERSION}] 115 Emby本地代理：stream 302直链返回，'
+                    f'映射={lookup_ms:.1f}ms，解析={elapsed:.1f}ms，总耗时={total:.1f}ms')
         return Response(
             status_code=302,
             headers={
                 'Location': location,
                 'Cache-Control': 'no-store',
                 'Referrer-Policy': 'no-referrer',
-                'Server-Timing': f'p115-emby-proxy;dur={elapsed:.1f}',
+                'Server-Timing': (f'p115-emby-proxy;dur={total:.1f}, emby-lookup;dur={lookup_ms:.1f}, '
+                                  f'p115-resolve;dur={elapsed:.1f}'),
             },
         )
 
@@ -214,6 +294,12 @@ def build_proxy_app(service, emby_url, direct_path=False, upstream_client=None):
         body = await request.body()
         req = client.build_request(request.method, target_url, headers=req_headers, content=body)
         upstream = await client.send(req, stream=True)
+        if (progress and request.method == 'POST' and PROGRESS_RE.fullmatch(request.url.path)
+                and 200 <= upstream.status_code < 300):
+            try:
+                progress.report(body)
+            except Exception:
+                logger.warning('115 下一集预转存调度失败，保留 Emby 原始响应')
         resp_headers = dict(_filter_headers(upstream.headers))
         if upstream.is_stream_consumed:
             return Response(content=upstream.content, status_code=upstream.status_code, headers=resp_headers)
@@ -234,7 +320,11 @@ def build_proxy_app(service, emby_url, direct_path=False, upstream_client=None):
         if pb_match and request.method in ('GET', 'POST'):
             started = time.monotonic()
             try:
-                return await handle_playback_info(request, client, pb_match.group(1))
+                response = await handle_playback_info(request, client, pb_match.group(1))
+                elapsed = (time.monotonic() - started) * 1000
+                response.headers.append('Server-Timing', f'emby-info;dur={elapsed:.1f}')
+                logger.info(f'115 Emby本地代理：PlaybackInfo 状态={response.status_code}，耗时={elapsed:.1f}ms')
+                return response
             except httpx.HTTPError as exc:
                 timed_out = isinstance(exc, httpx.TimeoutException)
                 status = 504 if timed_out else 502
@@ -273,6 +363,11 @@ def build_proxy_app(service, emby_url, direct_path=False, upstream_client=None):
         try:
             yield
         finally:
+            tasks = list(pending_lookups.values())
+            for task in tasks:
+                task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
             del starlette_app.state.playback_resolver
             if owns_client:
                 await starlette_app.state.client.aclose()

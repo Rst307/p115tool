@@ -24,6 +24,7 @@ class Service:
         self._lock=threading.RLock(); self._stop=threading.Event(); self._worker=None
         self._playback_idle = threading.Condition(self._lock)
         self._active_playbacks = 0
+        self._prefetching = False
         self._closed=False; self.recognizer=recognizer
         self._db=None
         from .virtual_organize import organize_virtual
@@ -466,6 +467,42 @@ class Service:
                 (file.file_id,token,file.pickcode,file.name,file.size,file.sha1,file.parent_id,path))
             return token
 
+    def prefetch_next(self, token):
+        """Run at most one speculative copy. Never queue behind foreground work."""
+        cfg = self.config
+        # This runs on the proxy event loop. Defer to the next progress report
+        # instead of blocking it behind SQLite or another foreground operation.
+        if not self._lock.acquire(blocking=False):
+            return False
+        try:
+            if (self._closed or not cfg.enabled or not cfg.emby_proxy_enabled or not cfg.emby_prefetch_next
+                    or cfg.use_moviepilot_auth or not cfg.temp_cid or self._prefetching or self._active_playbacks):
+                return False
+            self._prefetching = True
+            try:
+                threading.Thread(target=self._prepare_episode, args=(token,),
+                                 name='p115tool-next-episode', daemon=True).start()
+            except Exception:
+                self._prefetching = False
+                raise
+            return True
+        finally:
+            self._lock.release()
+
+    def _prepare_episode(self, token):
+        started = time.monotonic()
+        try:
+            if self.storage.playback.prepare_next(token):
+                logger.info(f'115 下一集预转存完成，耗时={(time.monotonic()-started)*1000:.1f}ms')
+        except InterruptedError:
+            pass
+        except Exception as exc:
+            logger.warning(f'115 下一集预转存未完成，类型={type(exc).__name__}')
+        finally:
+            with self._playback_idle:
+                self._prefetching = False
+                self._playback_idle.notify_all()
+
     def play(self,token,ua):
         with self._playback_idle:
             if self._closed: raise ToolError('Service stopped')
@@ -489,7 +526,7 @@ class Service:
             self._closed=True; self._stop.set(); worker=self._worker
             self._auto_revision+=1; self._rerun=False
             if self._auto_timer: self._auto_timer.cancel(); self._auto_timer=None
-            self._playback_idle.wait_for(lambda: not self._active_playbacks)
+            self._playback_idle.wait_for(lambda: not self._active_playbacks and not self._prefetching)
         from .iso_transfer import unregister
         unregister(self)
         if worker and worker is not threading.current_thread(): worker.join()

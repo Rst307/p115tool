@@ -1,6 +1,8 @@
 """Efficient 302 playback orchestration, per-resource locking, and virtual copy resolution."""
 from collections import OrderedDict
+from concurrent.futures import Future
 from contextlib import contextmanager
+import re
 import threading
 import time
 import uuid
@@ -173,6 +175,7 @@ class PlaybackManager:
         self._verified_copies = OrderedDict()
         self._unavailable_shares = OrderedDict()
         self._verified_lock = threading.Lock()
+        self._root_reads = {}
 
     @staticmethod
     def _ready_copy_identity(copy):
@@ -180,15 +183,16 @@ class PlaybackManager:
             return (copy['root_cid'], copy['folder_cid'], copy['folder_name'], copy['file_id'], copy['received_at'])
         return None
 
-    def _cookie_copy_for_playback(self, media_id):
+    def _cookie_copy_for_playback(self, media_id, requested_at):
         # The caller holds this resource's gate through validation and lease extension.
         copy = self.storage.copy(media_id)
         identity = self._ready_copy_identity(copy)
         with self._verified_lock:
             cached = self._verified_copies.get(media_id)
         if cached:
-            expires, verified_identity, actual = cached
-            if identity == verified_identity and time.monotonic() < expires:
+            expires, verified_identity, actual, pending_before = cached
+            if (identity == verified_identity and time.monotonic() < expires
+                    and (pending_before is None or requested_at <= pending_before)):
                 row = self.storage.row(media_id)
                 if row and row['kind'] == 'VIRTUAL' and row['share_fid'] and matches_copy(actual, row, copy['folder_cid']):
                     logger.info(f'115播放流程：媒体={media_id}，步骤=复用近期副本核实结果')
@@ -197,10 +201,14 @@ class PlaybackManager:
                 self._verified_copies.pop(media_id, None)
 
         actual = self.storage.ensure_copy(media_id)
-        # Give freshly transferred or replaced copies a live check on the next play.
-        if identity and self._ready_copy_identity(self.storage.copy(media_id)) == identity:
+        # Only requests already waiting on a transfer may reuse its first check.
+        # A subsequent independent play still detects manual removal immediately.
+        verified = self._ready_copy_identity(self.storage.copy(media_id))
+        if verified and actual.file_id == verified[3]:
+            now = time.monotonic()
             with self._verified_lock:
-                self._verified_copies[media_id] = (time.monotonic() + VERIFIED_COPY_TTL, identity, actual)
+                self._verified_copies[media_id] = (now + VERIFIED_COPY_TTL, verified, actual,
+                                                   None if identity == verified else now)
                 if len(self._verified_copies) > VERIFIED_COPY_MAX:
                     self._verified_copies.popitem(last=False)
         return actual
@@ -235,12 +243,33 @@ class PlaybackManager:
             raise SafetyError('Temporary contents not uniquely verified')
         return candidates[0]
 
-    def create_copy_folder(self, media_id, root, abandoned=None):
-        if not root:
+    def _verify_root(self, root):
+        if not root or str(root) == '0':
             raise SafetyError('Temporary directory not configured')
-        root_path = getattr(self.client, 'temporary_root_path', self.client.directory_path)
-        if str(root) == '0' or root_path(root) == '/':
-            raise SafetyError('Invalid temporary root')
+        with self._verified_lock:
+            pending = self._root_reads.get(root)
+            if pending is None:
+                self._root_reads[root] = future = Future()
+        if pending is not None:
+            return pending.result()
+        started = time.monotonic()
+        try:
+            root_path = getattr(self.client, 'temporary_root_path', self.client.directory_path)
+            if root_path(root) == '/':
+                raise SafetyError('Invalid temporary root')
+            future.set_result(None)
+        except BaseException as exc:
+            future.set_exception(exc)
+            raise
+        finally:
+            with self._verified_lock:
+                self._root_reads.pop(root, None)
+            logger.info(f'115播放流程：步骤=核实临时根目录，耗时={(time.monotonic()-started)*1000:.1f}ms')
+
+    def create_copy_folder(self, media_id, root, abandoned=None):
+        self._verify_root(root)
+        if self.service._stop.is_set():
+            raise InterruptedError()
         name = 'p115tool-' + uuid.uuid4().hex
         # Commit the new identity before creating; an unknown result is never retried.
         with self.service.transaction() as db:
@@ -513,6 +542,49 @@ class PlaybackManager:
                 fresh_receive = True
                 recover_unknown = False
 
+    def prepare_next(self, token):
+        """Only prepare an unambiguous sibling in an indexed, owned virtual series."""
+        if (not self.config.emby_prefetch_next or self.config.use_moviepilot_auth
+                or not self.config.temp_cid or self.service._stop.is_set()):
+            return False
+        with self.storage._gate.shared():
+            eligible = """
+                FROM virtual_editions e JOIN strm_files f ON f.file_id=e.media_id
+                JOIN resource_storage s ON s.media_id=e.media_id
+                WHERE e.stable_id=e.media_id AND s.kind='VIRTUAL' AND s.stage='READY'
+                AND NOT EXISTS (SELECT 1 FROM removed_storage_records r WHERE r.media_id=e.media_id)
+            """
+            current = self.service.query('SELECT e.identity,e.media_id ' + eligible + ' AND f.token=?',
+                                         (token,), one=True)
+            if not current:
+                return False
+            match = re.fullmatch(r'(tv:[1-9]\d*:[1-9]\d*:)([1-9]\d{0,3})(\|.*)', current['identity'])
+            if not match:
+                return False
+            identity = f'{match[1]}{int(match[2])+1}{match[3]}'
+            candidates = self.service.query('SELECT e.media_id ' + eligible + ' AND e.identity=? LIMIT 2',
+                                            (identity,))
+            if len(candidates) != 1:
+                return False
+            mid = candidates[0]['media_id']
+            with self.storage._gate.for_media(mid, timeout=0):
+                # Never turn a prefetch into a recovery, quality fallback or share-link probe.
+                copy = self.storage.copy(mid)
+                if copy and (copy['stage'] != 'EMPTY' or copy['root_cid'] != self.config.temp_cid):
+                    return False
+                if self.service.query('SELECT 1 FROM virtual_selections WHERE stable_id=?', (mid,), one=True):
+                    return False
+                next_row = self.storage.row(mid)
+                if not next_row['sha1'] or not next_row['share_fid'] or not next_row['share_code']:
+                    return False
+                try:
+                    self.storage.upgrades.owned_output(self.storage.row(current['media_id']))
+                    self.storage.upgrades.owned_output(next_row)
+                except (OSError, SafetyError, UnicodeError):
+                    return False
+                self.storage.ensure_copy(mid, recover_unknown=False)
+                return True
+
     def play_moviepilot_copy(self, media_id, ua):
         with self.storage._gate.for_media(media_id):
             selection = self.service.query(
@@ -622,6 +694,7 @@ class PlaybackManager:
             return url
 
     def play(self, media_id, ua, target=None):
+        requested_at = time.monotonic()
         if self.service._stop.is_set():
             raise ToolError('Service stopped')
         native = self.config.use_moviepilot_auth
@@ -670,7 +743,7 @@ class PlaybackManager:
             # A selected edition can have its own cleanup and copy checkpoint.
             with self.storage._gate.for_media(media_id, timeout=PLAYBACK_RESOURCE_WAIT):
                 try:
-                    actual = self._cookie_copy_for_playback(media_id)
+                    actual = self._cookie_copy_for_playback(media_id, requested_at)
                 except ShareUnavailable:
                     actual = self._find_abandoned_copy(media_id)
                     if actual is None:

@@ -36,6 +36,7 @@ class Config:
     emby_url: str = ''
     emby_proxy_port: int = 8095
     emby_proxy_direct_path: bool = False
+    emby_prefetch_next: bool = False
     allowed_cdn_suffixes: list = field(default_factory=lambda: ['115.com','115cdn.com','115cdn.net','115cdn.cn'])
     media_extensions: list = field(default_factory=lambda: ['.mkv','.mp4','.avi','.mov','.ts','.m2ts','.iso','.wmv','.flv','.m4v','.mpg','.mpeg'])
 
@@ -46,7 +47,7 @@ class Config:
         if 'source_cids_json' in data:
             data['source_cids'] = json.loads(data.pop('source_cids_json'))
         data = {k:v for k,v in data.items() if k in {f.name for f in fields(cls)}}
-        for k in ('enabled','cookie_auto_refresh','use_moviepilot_auth','scheduled','organize_scheduled','auto_after_transfer','temp_cleanup','recycle_purge','recycle_empty_scheduled','emby_proxy_enabled','emby_proxy_direct_path'):
+        for k in ('enabled','cookie_auto_refresh','use_moviepilot_auth','scheduled','organize_scheduled','auto_after_transfer','temp_cleanup','recycle_purge','recycle_empty_scheduled','emby_proxy_enabled','emby_proxy_direct_path','emby_prefetch_next'):
             if k in data and type(data[k]) is not bool: raise ValueError('Invalid boolean')
         if 'emby_proxy_port' in data:
             v=data['emby_proxy_port']
