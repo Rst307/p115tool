@@ -12,6 +12,7 @@ from p115tool.emby_proxy import EmbyProxyServer, build_proxy_app, extract_plugin
 
 TOKEN = 'AbCdEfGhIjKlMnOpQrStUvWxYz0123456789'
 DIRECT_LINK = 'https://cdn.115cdn.net/direct/video.mkv?t=123'
+EMBY_AUTH = {'X-Emby-Token': 'fixture-auth'}
 
 
 class FakeService:
@@ -81,7 +82,7 @@ class EmbyProxyTests(unittest.TestCase):
         upstream = httpx.AsyncClient(transport=httpx.MockTransport(handler))
         app = build_proxy_app(service, 'http://192.168.0.2:8096', direct_path=True, upstream_client=upstream)
 
-        with TestClient(app) as client:
+        with TestClient(app, headers=dict(EMBY_AUTH)) as client:
             # 1. Normal Emby request passes through transparently.
             info = client.get('/emby/System/Info/Public')
             self.assertEqual(info.status_code, 200)
@@ -124,7 +125,7 @@ class EmbyProxyTests(unittest.TestCase):
 
         upstream = httpx.AsyncClient(transport=httpx.MockTransport(handler))
         app = build_proxy_app(service, 'http://192.168.0.2:8096', direct_path=False, upstream_client=upstream)
-        with TestClient(app) as client:
+        with TestClient(app, headers=dict(EMBY_AUTH)) as client:
             # PlaybackInfo uses API UA and passes through immediately without calling service.play.
             pb = client.post('/emby/Items/42/PlaybackInfo', headers={'User-Agent': 'SenPlayer-API/2.0'})
             self.assertEqual(pb.status_code, 200)
@@ -156,7 +157,7 @@ class EmbyProxyTests(unittest.TestCase):
 
         upstream = httpx.AsyncClient(transport=httpx.MockTransport(handler))
         app = build_proxy_app(service, 'http://192.168.0.2:8096', direct_path=True, upstream_client=upstream)
-        with TestClient(app) as client:
+        with TestClient(app, headers=dict(EMBY_AUTH)) as client:
             pb = client.post('/emby/Items/42/PlaybackInfo', headers={'User-Agent': 'SenPlayer/2.0'})
         self.assertEqual(pb.status_code, 200)
         self.assertEqual(pb.json()['MediaSources'][0]['Path'], lan_url)
@@ -173,7 +174,8 @@ class EmbyProxyTests(unittest.TestCase):
             return httpx.Response(200, json=payload)
 
         upstream = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-        with TestClient(build_proxy_app(service, 'http://emby.test', upstream_client=upstream)) as client:
+        with TestClient(build_proxy_app(service, 'http://emby.test', upstream_client=upstream),
+                        headers=dict(EMBY_AUTH)) as client:
             response = client.get('/emby/Items/42/PlaybackInfo?UserId=fixture', headers={'X-Emby-Token': 'fixture-auth'})
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), payload)
@@ -192,7 +194,8 @@ class EmbyProxyTests(unittest.TestCase):
             raise httpx.ReadTimeout(auth, request=request)
 
         upstream = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-        with TestClient(build_proxy_app(service, 'http://emby.test', upstream_client=upstream)) as client:
+        with TestClient(build_proxy_app(service, 'http://emby.test', upstream_client=upstream),
+                        headers=dict(EMBY_AUTH)) as client:
             for method, expected in (('POST', ['POST']), ('GET', ['GET', 'GET'])):
                 with self.subTest(method=method), self.assertLogs('p115tool.emby_proxy', level='WARNING') as logs:
                     requests.clear()
@@ -216,7 +219,8 @@ class EmbyProxyTests(unittest.TestCase):
             return httpx.Response(200, content=b'local-video')
 
         upstream = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-        with TestClient(build_proxy_app(service, 'http://emby.test', upstream_client=upstream)) as client:
+        with TestClient(build_proxy_app(service, 'http://emby.test', upstream_client=upstream),
+                        headers=dict(EMBY_AUTH)) as client:
             for when in ('before-playback-info', 'after-playback-info'):
                 with self.subTest(when=when):
                     local = client.get('/emby/Videos/42/stream?MediaSourceId=local',
@@ -242,12 +246,77 @@ class EmbyProxyTests(unittest.TestCase):
             return httpx.Response(200, content=b'emby-transcode')
 
         upstream = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-        with TestClient(build_proxy_app(service, 'http://emby.test', upstream_client=upstream)) as client:
+        with TestClient(build_proxy_app(service, 'http://emby.test', upstream_client=upstream),
+                        headers=dict(EMBY_AUTH)) as client:
             client.get('/emby/Items/42/PlaybackInfo')
             response = client.get('/emby/Videos/42/stream.mp4?MediaSourceId=cloud&Static=false', follow_redirects=False)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.content, b'emby-transcode')
         self.assertEqual(service.calls, [])
+
+    def test_proxy_preserves_prefix_encoded_path_and_headers_on_passthrough(self):
+        service = FakeService()
+        seen = []
+
+        def handler(request):
+            seen.append((request.url.raw_path, request.headers))
+            return httpx.Response(200, content=b'ok', headers=[
+                ('Set-Cookie', 'one=1'), ('Set-Cookie', 'two=2'),
+                ('Connection', 'X-Hop'), ('X-Hop', 'removed'),
+            ])
+
+        upstream = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        app = build_proxy_app(service, 'http://emby.test/library/emby/', upstream_client=upstream)
+        with TestClient(app) as client:
+            response = client.get('/emby/Items/a%2Fb?x=a%2Fb&x=c', headers={
+                'Connection': 'X-Private', 'X-Private': 'removed',
+            })
+            client.cookies.clear()
+            client.get('/library/emby/System/Info/Public')
+        self.assertEqual(seen[0][0], b'/library/emby/Items/a%2Fb?x=a%2Fb&x=c')
+        self.assertNotIn('x-private', seen[0][1])
+        self.assertEqual(seen[1][0], b'/library/emby/System/Info/Public')
+        self.assertNotIn('cookie', seen[1][1])
+        self.assertEqual(response.headers.get_list('set-cookie'), ['one=1', 'two=2'])
+        self.assertNotIn('x-hop', response.headers)
+
+    def test_cached_playback_info_requires_the_same_emby_credentials(self):
+        service = FakeService()
+        lan_url = service.config.playback_url(TOKEN)
+
+        def handler(request):
+            if request.headers.get('x-emby-token') != EMBY_AUTH['X-Emby-Token']:
+                return httpx.Response(401)
+            return httpx.Response(200, json={'MediaSources': [{'Id': 'cloud', 'Path': lan_url}]})
+
+        upstream = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        app = build_proxy_app(service, 'http://emby.test', upstream_client=upstream)
+        with TestClient(app, follow_redirects=False) as client:
+            self.assertEqual(client.get('/emby/Items/42/PlaybackInfo', headers=EMBY_AUTH).status_code, 200)
+            stream = '/emby/Videos/42/stream?MediaSourceId=cloud'
+            for headers in ({}, {'X-Emby-Token': 'other-fixture'}):
+                self.assertEqual(client.get(stream, headers=headers).status_code, 401)
+            self.assertEqual(service.calls, [])
+            self.assertEqual(client.get(stream, headers=EMBY_AUTH).headers['location'], DIRECT_LINK)
+
+    def test_cold_stream_uses_authenticated_playback_info_and_moviepilot_base_path(self):
+        service = FakeService()
+        service.config = Config.from_dict({'public_url': 'http://moviepilot.test/mp'})
+        lan_url = service.config.playback_url(TOKEN)
+
+        def handler(request):
+            self.assertEqual(request.method, 'GET')
+            self.assertEqual(request.url.path, '/emby/Items/42/PlaybackInfo')
+            self.assertEqual(request.url.params['api_key'], 'fixture')
+            self.assertEqual(request.url.params['userid'], 'user')
+            return httpx.Response(200, json={'MediaSources': [{'Id': 'cloud', 'Path': lan_url}]})
+
+        upstream = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        app = build_proxy_app(service, 'http://emby.test/emby', upstream_client=upstream)
+        with TestClient(app, follow_redirects=False) as client:
+            response = client.get('/Videos/42/original.mkv?MediaSourceId=cloud&API_KEY=fixture&UserId=user')
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(response.headers['location'], DIRECT_LINK)
 
     def test_overlapping_stream_head_and_get_share_one_link_lookup(self):
         self.assert_overlapping_stream_lookups('session-a', expected_calls=1)
@@ -285,7 +354,7 @@ class EmbyProxyTests(unittest.TestCase):
 
             async with app.router.lifespan_context(app), httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=observed), base_url='http://proxy.test',
-                headers={'User-Agent': 'Player fixture'},
+                headers={**EMBY_AUTH, 'User-Agent': 'Player fixture'},
             ) as client:
                 await client.post('/emby/Items/42/PlaybackInfo')
                 head = asyncio.create_task(client.head(path, params={'PlaySessionId': 'session-a'}))

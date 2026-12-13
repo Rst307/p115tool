@@ -3,7 +3,7 @@
     "name": "115 工具箱",
     "description": "实际与虚拟存储、分享临时转存、分类STRM及302播放",
     "labels": "115,STRM,媒体管理",
-    "version": "0.2.86",
+    "version": "0.2.87",
     "system_version": ">=2.15.6,<3",
     "icon": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Frontend/refs/heads/v2/src/assets/images/misc/u115.png",
     "author": "Rst307",
@@ -11,6 +11,7 @@
     "v3": false,
     "release": true,
     "history": {
+      "v0.2.87": "修复 Emby 反代的子路径重复与 STRM 子路径识别，按 Emby 凭据隔离播放缓存，保留普通转发的 Range 响应与重复响应头",
       "v0.2.86": "新增独立 AI 加剧网页，密钥登录后可提交虚拟导入和查看进度，支持退出与单独撤销全部网页登录。",
       "v0.2.85": "新增默认关闭的 AI 加剧 API。使用独立密钥提交 115 分享、生成虚拟 STRM 并查询任务进度，支持密钥重置与撤销。",
       "v0.2.84": "增加可选的 Emby 下一集预转存，合并并发媒体查询、临时根目录与首次副本核实，记录分段起播耗时",

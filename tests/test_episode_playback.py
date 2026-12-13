@@ -71,7 +71,7 @@ class ProxyTests(unittest.TestCase):
                         headers={'X-Emby-Token': 'fixture'}) as client:
                     path = '/emby/Videos/42/stream?MediaSourceId=a&PlaySessionId=session'
                     responses = await asyncio.gather(client.head(path), client.get(path))
-                    self.assertEqual(queries, ['/emby/Items/42'])
+                    self.assertEqual(queries, ['/emby/Items/42/PlaybackInfo'])
                     for response in responses:
                         self.assertEqual(response.status_code, 302)
                         self.assertIn('emby-lookup;dur=', response.headers['server-timing'])

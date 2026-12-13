@@ -4,11 +4,12 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 import asyncio
 from collections import OrderedDict
+from hashlib import sha256
 import json
 import re
 import threading
 import time
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import httpx
 import uvicorn
@@ -28,14 +29,16 @@ except ModuleNotFoundError:
 
 HOP_BY_HOP = frozenset({
     'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
-    'te', 'trailers', 'transfer-encoding', 'upgrade', 'host', 'content-length',
+    'proxy-connection', 'te', 'trailer', 'trailers', 'transfer-encoding', 'upgrade', 'host',
 })
 PLAYBACK_INFO_RE = re.compile(r'^(?:/emby)?/Items/([^/]+)/PlaybackInfo$', re.IGNORECASE)
 STREAM_RE = re.compile(r'^(?:/emby)?/Videos/([^/]+)/(?:stream(?:\.[^/]+)?|original(?:\.[^/]+)?)$', re.IGNORECASE)
-SOURCE_CACHE_TTL = 1800.0
+SOURCE_CACHE_TTL = 30.0
 SOURCE_CACHE_MAX = 2048
 PLAYBACK_LOOKUP_TIMEOUT = 5.0
 PROGRESS_RE = re.compile(r'^(?:/emby)?/Sessions/Playing/Progress/?$', re.IGNORECASE)
+AUTH_HEADERS = ('x-emby-token', 'x-mediabrowser-token', 'x-emby-authorization', 'authorization')
+AUTH_QUERY = frozenset({'api_key', 'x-emby-token', 'x-mediabrowser-token'})
 
 
 class EpisodeProgress:
@@ -96,37 +99,96 @@ class EpisodeProgress:
                 self.sessions.pop(key, None)
 
 
-def extract_plugin_token(path_value, playback_prefix):
+def extract_plugin_token(path_value, playback_prefix, public_path=''):
     """Return the p115Tool playback token if path_value is a plugin /play/{token} URL."""
     if not isinstance(path_value, str) or not path_value:
         return None
-    parsed = urlsplit(path_value.strip())
-    if parsed.scheme not in ('http', 'https') or not parsed.hostname:
+    try:
+        parsed = urlsplit(path_value.strip())
+        if parsed.scheme not in ('http', 'https') or not parsed.hostname:
+            return None
+    except ValueError:
         return None
     prefix = playback_prefix.rstrip('/') + '/play/'
-    if not parsed.path.startswith(prefix):
-        return None
-    token = parsed.path[len(prefix):]
-    return token if TOKEN_RE.fullmatch(token) else None
+    # Also recognize STRMs generated before a MoviePilot base path was configured.
+    for candidate in (prefix, public_path.rstrip('/') + prefix):
+        if parsed.path.startswith(candidate):
+            token = parsed.path[len(candidate):]
+            if TOKEN_RE.fullmatch(token):
+                return token
+    return None
 
 
 def _filter_headers(headers, extra_drop=()):
-    drop = HOP_BY_HOP | frozenset(h.lower() for h in extra_drop)
-    return [(k, v) for k, v in headers.items() if k.lower() not in drop]
+    drop = set(HOP_BY_HOP).union(extra_drop)
+    raw = [(name.lower(), value) for name, value in headers.raw]
+    for name, value in raw:
+        if name == b'connection':
+            drop.update(field.strip().lower() for field in value.decode('latin-1').split(','))
+    return [(name, value) for name, value in raw if name.decode('latin-1') not in drop]
+
+
+def _auth_context(request):
+    headers = [(name, val) for name in AUTH_HEADERS for val in request.headers.getlist(name)]
+    params = [(name.lower(), val) for name, val in request.query_params.multi_items()
+              if name.lower() in AUTH_QUERY or name.lower() == 'userid']
+    if not headers and not any(name in AUTH_QUERY and value for name, value in params):
+        return None, headers, params
+    return sha256(repr((headers, params)).encode()).digest(), headers, params
+
+
+def _buffered_response(upstream, *, decoded):
+    drop = ('content-encoding', 'content-length') if decoded else ()
+    headers = _filter_headers(upstream.headers, drop)
+    response = Response(upstream.content, status_code=upstream.status_code)
+    if any(name == b'content-length' for name, _ in headers):
+        response.raw_headers.clear()
+    response.raw_headers += headers
+    return response
 
 
 def build_proxy_app(service, emby_url, direct_path=False, upstream_client=None):
     """Build the Starlette ASGI app for local Emby 302 proxying."""
-    base_url = emby_url.rstrip('/')
+    base_url = httpx.URL(emby_url.rstrip('/'))
+    base_path = base_url.raw_path.rstrip(b'/')
+    route_mount = base_url.path.rstrip('/')
     playback_prefix = service.config.playback_prefix
-    source_tokens = {}      # (item_id, media_source_id or '') -> (token, expires_at)
+    public_path = urlsplit(service.config.public_url).path
+    source_tokens = {}      # ((item_id, auth), media_source_id or '') -> (token, expires_at)
     pending_lookups = {}
     progress = (EpisodeProgress(service) if service.config.emby_prefetch_next
                 and not service.config.use_moviepilot_auth and service.config.temp_cid else None)
 
-    def remember_token(item_id, media_source_id, token):
+    def upstream_url(path, query=b''):
+        if base_path and (path == base_path or path.startswith(base_path + b'/')):
+            mounted = path
+        elif base_path.lower().endswith(b'/emby') and (path.lower() + b'/').startswith(b'/emby/'):
+            mounted = base_path[:-5] + path
+        else:
+            mounted = base_path + path
+        return base_url.copy_with(raw_path=mounted + (b'?' + query if query else b''))
+
+    def route_path(request):
+        path = request.scope['path']
+        if route_mount and path.startswith(route_mount + '/'):
+            return path[len(route_mount):]
+        return path
+
+    def forward_request(request, body, *, timeout=None, identity=False):
+        path = request.scope.get('raw_path') or quote(request.scope['path']).encode('ascii')
+        url = upstream_url(path, request.scope['query_string'])
+        headers = _filter_headers(request.headers, ('accept-encoding',) if identity else ())
+        if identity:
+            headers.append((b'accept-encoding', b'identity'))
+        extensions = {'timeout': httpx.Timeout(timeout).as_dict()} if timeout is not None else None
+        # Building directly avoids attaching cookies collected from other clients.
+        return httpx.Request(request.method, url, headers=headers, content=body, extensions=extensions)
+
+    def remember_token(context, media_source_id, token):
         now = time.monotonic()
-        key = (item_id, media_source_id)
+        key = (context, media_source_id)
+        if context[1] is None:
+            return
         if not token:
             source_tokens.pop(key, None)
             return
@@ -138,130 +200,111 @@ def build_proxy_app(service, emby_url, direct_path=False, upstream_client=None):
                 source_tokens.pop(oldest, None)
         source_tokens[key] = (token, now + SOURCE_CACHE_TTL)
 
-    def lookup_token(item_id, media_source_id):
-        entry = source_tokens.get((item_id, media_source_id))
+    def lookup_token(context, media_source_id):
+        entry = source_tokens.get((context, media_source_id))
         if entry and time.monotonic() < entry[1]:
             return entry[0]
         return None
 
-    def remember_sources(item_id, sources, *, allow_default=True):
+    def remember_sources(context, sources, *, allow_default=True):
         tokens = {}
         default = None
         for source in sources:
             if not isinstance(source, dict):
                 continue
             source_id = str(source.get('Id') or '')
-            token = extract_plugin_token(source.get('Path'), playback_prefix)
+            token = extract_plugin_token(source.get('Path'), playback_prefix, public_path)
             if source_id:
-                remember_token(item_id, source_id, token)
                 tokens[source_id] = token
             if len(sources) == 1:
                 default = token
         if allow_default:
-            remember_token(item_id, '', default)
             tokens[''] = default
+        for source_id, token in tokens.items():
+            remember_token(context, source_id, token)
         return tokens
 
-    async def resolve_upstream_item_token(client, item_id, media_source_id, request):
+    async def resolve_upstream_item_token(client, context, media_source_id, request, params, headers):
         """Fallback lookup against local Emby when a client hits /Videos/.../stream directly."""
-        auth_headers = {}
-        for name in ('x-emby-token', 'x-mediabrowser-token', 'x-emby-authorization', 'authorization'):
-            val = request.headers.get(name)
-            if val:
-                auth_headers[name] = val
-        params = {'Fields': 'Path,MediaSources'}
-        for key in ('api_key', 'X-Emby-Token', 'x-emby-token'):
-            val = request.query_params.get(key)
-            if val:
-                params['api_key'] = val
-                break
-        if 'api_key' not in params and not auth_headers:
-            return None
         # Only coalesce simultaneous reads with the same credentials and player scope.
-        key = (item_id, media_source_id, _playback_scope(request),
-               tuple(params.items()), tuple(auth_headers.items()))
+        prefix = '/emby' if route_path(request).lower().startswith('/emby/') else ''
+        key = (context, media_source_id, _playback_scope(request), prefix)
         task = pending_lookups.get(key)
         if task is None:
-            task = asyncio.create_task(fetch_item_token(client, item_id, media_source_id, params, auth_headers))
+            path = f'{prefix}/Items/{quote(context[0], safe="")}/PlaybackInfo'.encode('ascii')
+            task = asyncio.create_task(fetch_item_token(client, context, media_source_id, path, params, headers))
             pending_lookups[key] = task
             task.add_done_callback(lambda finished: pending_lookups.pop(key, None))
         return await asyncio.shield(task)
 
-    async def fetch_item_token(client, item_id, media_source_id, params, auth_headers):
+    async def fetch_item_token(client, context, media_source_id, path, params, headers):
         try:
-            resp = await client.get(f'{base_url}/emby/Items/{item_id}', params=params, headers=auth_headers,
-                                    timeout=PLAYBACK_LOOKUP_TIMEOUT)
+            req = httpx.Request('GET', upstream_url(path), params=params, headers=headers,
+                                extensions={'timeout': httpx.Timeout(PLAYBACK_LOOKUP_TIMEOUT).as_dict()})
+            resp = await client.send(req, follow_redirects=False)
             if resp.status_code != 200:
                 return None
             data = resp.json()
         except (httpx.HTTPError, ValueError):
             return None
-        sources = data.get('MediaSources') if isinstance(data, dict) else None
+        sources = data.get('MediaSources') if isinstance(data, dict) and not data.get('ErrorCode') else None
         if isinstance(sources, list) and sources:
-            return remember_sources(item_id, sources).get(media_source_id)
-        if not media_source_id and isinstance(data, dict):
-            tok = extract_plugin_token(data.get('Path'), playback_prefix)
-            if tok:
-                remember_token(item_id, '', tok)
-                return tok
+            return remember_sources(context, sources).get(media_source_id)
         return None
 
     async def handle_playback_info(request: Request, client: httpx.AsyncClient, item_id: str):
-        target_url = base_url + request.url.path
-        if request.url.query:
-            target_url += '?' + request.url.query
-        req_headers = _filter_headers(request.headers, extra_drop=('accept-encoding',))
-        req_headers.append(('accept-encoding', 'identity'))
         body = await request.body()
         try:
-            upstream = await client.request(request.method, target_url, headers=req_headers, content=body)
+            upstream = await client.send(forward_request(request, body, identity=True), follow_redirects=False)
         except httpx.ReadTimeout:
             if request.method != 'GET':
                 raise
             # POST can open a stream. Retry only the read-only PlaybackInfo GET.
             logger.info(f'[v{PLUGIN_VERSION}] 115 Emby本地代理：PlaybackInfo GET 读取超时，重试一次')
-            upstream = await client.request('GET', target_url, headers=req_headers, content=body,
-                                            timeout=PLAYBACK_LOOKUP_TIMEOUT)
+            req = forward_request(request, body, timeout=PLAYBACK_LOOKUP_TIMEOUT, identity=True)
+            upstream = await client.send(req, follow_redirects=False)
         content_type = upstream.headers.get('content-type', '')
         if upstream.status_code != 200 or 'json' not in content_type.lower():
-            resp_headers = _filter_headers(upstream.headers, extra_drop=('content-encoding',))
-            return Response(content=upstream.content, status_code=upstream.status_code, headers=dict(resp_headers))
+            return _buffered_response(upstream, decoded=True)
 
         try:
             payload = upstream.json()
-        except Exception:
-            resp_headers = _filter_headers(upstream.headers, extra_drop=('content-encoding',))
-            return Response(content=upstream.content, status_code=upstream.status_code, headers=dict(resp_headers))
+        except (ValueError, RecursionError):
+            return _buffered_response(upstream, decoded=True)
 
-        sources = payload.get('MediaSources') if isinstance(payload, dict) else None
+        sources = payload.get('MediaSources') if isinstance(payload, dict) and not payload.get('ErrorCode') else None
         if isinstance(sources, list):
+            auth, _, _ = _auth_context(request)
             selected = any(key.lower() == 'mediasourceid' and value for key, value in request.query_params.multi_items())
-            if body and not selected:
+            if body:
                 try:
                     options = json.loads(body)
-                except ValueError:
+                except (ValueError, RecursionError):
                     options = None
-                selected = not isinstance(options, dict) or any(
+                # The request body can select a different playback user from the URL.
+                if not isinstance(options, dict) or any(k.lower() == 'userid' for k in options):
+                    auth = None
+                selected = selected or not isinstance(options, dict) or any(
                     key.lower() == 'mediasourceid' and value for key, value in options.items())
-            tokens = remember_sources(item_id, sources, allow_default=not selected)
+            tokens = remember_sources((item_id, auth), sources, allow_default=not selected)
             if progress:
                 progress.remember(item_id, payload, tokens)
 
-        resp_headers = dict(_filter_headers(upstream.headers, extra_drop=('content-encoding', 'content-length')))
-        resp_headers['content-type'] = 'application/json; charset=utf-8'
-        return Response(content=upstream.content, status_code=upstream.status_code, headers=resp_headers)
+        return _buffered_response(upstream, decoded=True)
 
     async def handle_stream(request: Request, client: httpx.AsyncClient, item_id: str):
         started = time.monotonic()
         params = request.query_params.multi_items()
         sources = {value for key, value in params if key.lower() == 'mediasourceid'}
         non_static = any(key.lower() == 'static' and value.lower() in ('false', '0') for key, value in params)
-        if len(sources) > 1 or non_static:
+        auth, auth_headers, auth_params = _auth_context(request)
+        if len(sources) > 1 or non_static or auth is None:
             return await forward_streaming(request, client)
         media_source_id = next(iter(sources), '')
-        token = lookup_token(item_id, media_source_id)
+        context = (item_id, auth)
+        token = lookup_token(context, media_source_id)
         if not token:
-            token = await resolve_upstream_item_token(client, item_id, media_source_id, request)
+            token = await resolve_upstream_item_token(client, context, media_source_id, request, auth_params, auth_headers)
         if not token:
             return await forward_streaming(request, client)
         lookup_ms = (time.monotonic() - started) * 1000
@@ -287,22 +330,16 @@ def build_proxy_app(service, emby_url, direct_path=False, upstream_client=None):
         )
 
     async def forward_streaming(request: Request, client: httpx.AsyncClient):
-        target_url = base_url + request.url.path
-        if request.url.query:
-            target_url += '?' + request.url.query
-        req_headers = _filter_headers(request.headers)
         body = await request.body()
-        req = client.build_request(request.method, target_url, headers=req_headers, content=body)
-        upstream = await client.send(req, stream=True)
-        if (progress and request.method == 'POST' and PROGRESS_RE.fullmatch(request.url.path)
+        upstream = await client.send(forward_request(request, body), stream=True, follow_redirects=False)
+        if (progress and request.method == 'POST' and PROGRESS_RE.fullmatch(route_path(request))
                 and 200 <= upstream.status_code < 300):
             try:
                 progress.report(body)
             except Exception:
                 logger.warning('115 下一集预转存调度失败，保留 Emby 原始响应')
-        resp_headers = dict(_filter_headers(upstream.headers))
         if upstream.is_stream_consumed:
-            return Response(content=upstream.content, status_code=upstream.status_code, headers=resp_headers)
+            return _buffered_response(upstream, decoded='content-encoding' in upstream.headers)
 
         async def iterator():
             try:
@@ -311,11 +348,13 @@ def build_proxy_app(service, emby_url, direct_path=False, upstream_client=None):
             finally:
                 await upstream.aclose()
 
-        return StreamingResponse(iterator(), status_code=upstream.status_code, headers=resp_headers)
+        response = StreamingResponse(iterator(), status_code=upstream.status_code)
+        response.raw_headers = _filter_headers(upstream.headers)
+        return response
 
     async def dispatch_proxy(request: Request):
         client = request.app.state.client
-        path = request.url.path
+        path = route_path(request)
         pb_match = PLAYBACK_INFO_RE.match(path)
         if pb_match and request.method in ('GET', 'POST'):
             started = time.monotonic()
