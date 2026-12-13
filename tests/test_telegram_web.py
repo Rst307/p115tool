@@ -22,6 +22,33 @@ def preview(posts, *, username='example', more=False):
 
 
 class PreviewParserTests(unittest.TestCase):
+    def test_forward_pagination_marker(self):
+        html = preview([(12, '新闻', '')]).replace('</section>',
+            '<a class="tme_messages_more js-messages_more" data-after="12" href="https://evil.test/"></a></section>')
+        self.assertTrue(parse_preview(html, 'example').more_after)
+
+    def test_link_target_takes_precedence_over_display_text(self):
+        link = 'https://115.com/s/abcdef'
+        for target, expected in [(link + '?password=ab12', [('abcdef', 'ab12')]),
+                                 ('https://other.test/', [])]:
+            html = preview([(10, f'😀<a href="{target}">{link}</a>', '')])
+            self.assertEqual(extract_shares(parse_preview(html, 'example').messages[0]), (expected, 0))
+
+    def test_repeated_link_and_button_do_not_create_empty_password_jobs(self):
+        link = 'https://115.com/s/abcdef'
+        html = preview([(10, f'提取码：ab12<br><a href="{link}">{link}</a>',
+                         f'<a class="tgme_widget_message_inline_button" href="{link}">获取</a>')])
+        self.assertEqual(extract_shares(parse_preview(html, 'example').messages[0]), ([('abcdef', 'ab12')], 0))
+
+    def test_code_inside_anchor_text(self):
+        html = preview([(10, '<a href="https://115.com/s/abcdef">点击获取（密码：ab12）</a>', '')])
+        self.assertEqual(extract_shares(parse_preview(html, 'example').messages[0]), ([('abcdef', 'ab12')], 0))
+
+    def test_message_outside_history_is_rejected(self):
+        html = preview([]) + '<div class="tgme_widget_message" data-post="example/42"></div>'
+        with self.assertRaises(PublicChannelError):
+            parse_preview(html, 'example')
+
     def test_visible_hidden_utf16_and_button_links(self):
         html = preview([(10, '😀<a href="https://115.com/s/abcdef">点击链接</a><br/>提取码：ab12', ''),
             (11, 'https://115.com/s/ghijkl?password=cd34&amp;other=invalid', ''),
@@ -142,6 +169,54 @@ class PublicMonitorTests(unittest.TestCase):
         asyncio.run(self.monitor._read_public_channel('@example'))
         self.assertEqual([r['message_id'] for r in self.rows()],[11,13]);self.assertEqual(self.cursor()['message_id'],14)
         self.assertEqual([call.kwargs for call in self.monitor._web.page.await_args_list],[{'after':10},{'after':12}])
+
+    def test_empty_channel_then_multiple_pages_including_first_post(self):
+        self.monitor._web = NS(page=AsyncMock(side_effect=[
+            PublicPage([]), PublicPage([message('https://115.com/s/abcdef', 1)]),
+            PublicPage([message('', 20)], more_after=True),
+            PublicPage([message('https://115.com/s/ghijkl', 24)], True)]), close=AsyncMock())
+        asyncio.run(self.monitor._read_public_channel('@example'))
+        self.assertEqual(self.cursor()['message_id'], 0)
+        asyncio.run(self.monitor._read_public_channel('@example'))
+        self.assertEqual([r['message_id'] for r in self.rows()], [1, 24])
+        self.assertEqual(self.cursor()['message_id'], 24)
+        self.assertEqual([c.kwargs for c in self.monitor._web.page.await_args_list],
+                         [{}, {'before':2}, {'after':1}, {'after':20}])
+
+    def test_forward_pages_are_bounded_and_stop_on_backpressure(self):
+        self.monitor._cursor('web:@example', 10)
+        async def read(reference, *, after):
+            return PublicPage([message(f'https://115.com/s/example{after}', after+1)], more_after=True)
+        self.monitor._web = NS(page=AsyncMock(side_effect=read), close=AsyncMock())
+        asyncio.run(self.monitor._read_public_channel('@example'))
+        self.assertEqual(self.cursor()['message_id'], 15)
+        with patch('p115tool.telegram.BACKLOG_LIMIT', 6):
+            asyncio.run(self.monitor._read_public_channel('@example'))
+        self.assertEqual(self.cursor()['message_id'], 16)
+        self.assertEqual(self.monitor._web.page.await_count, 7)
+        self.assertEqual([r['message_id'] for r in self.rows()], list(range(11, 17)))
+
+    def test_stalled_forward_page_is_not_success(self):
+        self.monitor._cursor('web:@example', 10)
+        self.monitor._web = NS(page=AsyncMock(return_value=PublicPage([message('', 10)], more_after=True)),
+                               close=AsyncMock())
+        with self.assertRaises(PublicChannelError):
+            asyncio.run(self.monitor._read_public_channel('@example'))
+        self.assertEqual(self.cursor()['message_id'], 10)
+
+    def test_web_anchor_runs_one_virtual_import_with_correct_code(self):
+        self.monitor.settings.update(channels=['@example'], history_limit=1)
+        link = 'https://115.com/s/abcdef'
+        html = preview([(42, f'标题<br>😀<a href="{link}?password=ab12">{link}</a>', '')])
+        self.monitor._web = NS(page=AsyncMock(return_value=parse_preview(html, 'example')), close=AsyncMock())
+        asyncio.run(self.monitor._poll())
+        if self.service.storage._thread:
+            self.service.storage._thread.join(5)
+        self.assertEqual([(r['state'], r['password']) for r in self.rows()], [('DONE', 'ab12')])
+        self.assertEqual(len(self.drive.calls), 1)
+        self.assertEqual(len(list(Path(self.config.strm_dir).rglob('*.strm'))), 1)
+        for secret in ('abcdef', 'ab12'):
+            self.assertNotIn(secret, json.dumps(self.monitor.snapshot()))
 
     def test_first_history_walks_back_then_imports_oldest_first(self):
         self.monitor.settings['history_limit']=3

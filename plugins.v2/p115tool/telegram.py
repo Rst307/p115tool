@@ -19,9 +19,10 @@ from .models import ToolError
 from .import_history import message_title, display_name
 from .private_files import private_write
 
-URL = re.compile(r'https?://[^\s<>"\'，。；）)\]】]+', re.I)
+URL = re.compile(r'https?://[^\s<>"\'，。；（）：【】「」《》、()\[\]\u200b\ufeff]+', re.I)
 PASSWORD = re.compile(r'(?:提取码|提取密码|访问码|访问密码|密码|口令|pwd|password)\s*[:：=]?\s*([A-Za-z0-9]{4})(?![A-Za-z0-9])', re.I)
 BACKLOG_LIMIT = 1000
+WEB_PAGES_PER_POLL = 5
 NETWORK_INTERVAL = 300
 NETWORK_COOLDOWN = 30
 NETWORK_TIMEOUT = 15
@@ -55,44 +56,79 @@ def proxy_options(value):
             'password': unquote(url.password) if url.password else None, 'rdns': True}
 
 
-def extract_shares(message):
-    """Parse visible URLs, UTF-16 text links and URL buttons without fetching URLs.
-
-    A password belongs to the following text up to the next share. A single
-    share may also use a code before its link. Ambiguous codes are never guessed.
-    """
-    text = (getattr(message, 'message', '') or '')[:65536]
-    candidates = [(m.start(), m.end(), m.group()) for m in URL.finditer(text)]
-    encoded = text.encode('utf-16-le')
-    for entity in getattr(message, 'entities', None) or []:
+def _text_links(text, entities):
+    """Convert Telegram UTF-16 boundaries once, including emoji before links."""
+    if not entities:
+        return
+    positions = {0: 0}
+    units = 0
+    for index, char in enumerate(text, 1):
+        units += 2 if ord(char) > 0xffff else 1
+        positions[units] = index
+    for entity in entities:
         url = getattr(entity, 'url', None)
-        if not isinstance(url, str): continue
-        offset = getattr(entity, 'offset', 0); length = getattr(entity, 'length', 0)
-        if type(offset) is not int or type(length) is not int or offset < 0 or length < 0: continue
-        start = len(encoded[:offset * 2].decode('utf-16-le', errors='ignore'))
-        end = len(encoded[:(offset + length) * 2].decode('utf-16-le', errors='ignore'))
-        candidates.append((start, end, url))
+        offset = getattr(entity, 'offset', None)
+        length = getattr(entity, 'length', None)
+        if not isinstance(url, str) or type(offset) is not int or type(length) is not int:
+            continue
+        if length >= 0 and offset in positions and offset + length in positions:
+            yield positions[offset], positions[offset + length], url
+
+
+def extract_shares(message):
+    """Resolve each share once per post, without following any links."""
+    text = (getattr(message, 'message', '') or '')[:65536]
+    candidates = list(_text_links(text, getattr(message, 'entities', None)))
+    # The label of a text link is not a second target. Mask even untrusted
+    # destinations so a misleading label cannot become a valid import.
+    covered = bytearray(len(text))
+    for start, end, _ in candidates:
+        covered[start:end] = b'\x01' * (end - start)
+    visible = list(text)
+    for match in URL.finditer(text):
+        if not any(covered[match.start():match.end()]):
+            candidates.append((match.start(), match.end(), match.group().rstrip('.,;!')))
+        visible[match.start():match.end()] = ' ' * len(match.group())
     markup = getattr(message, 'reply_markup', None)
     for row in getattr(markup, 'rows', None) or []:
         for button in getattr(row, 'buttons', None) or []:
             url = getattr(button, 'url', None)
             if isinstance(url, str): candidates.append((len(text), len(text), url))
-    valid = []
-    for start, end, url in sorted(set(candidates)):
-        try: code, password = parse_share(url, '')
-        except (ValueError, TypeError): continue
-        valid.append((start, end, code, password))
-    results = []; ambiguous = 0
-    for index, (start, end, code, password) in enumerate(valid):
-        if not password:
-            stop = valid[index + 1][0] if index + 1 < len(valid) else len(text)
-            context = text[end:min(stop, end + 400)]
-            if len(valid) == 1: context = text
-            codes = set(PASSWORD.findall(context))
-            if len(codes) > 1:
-                ambiguous += 1; continue
-            password = next(iter(codes), '')
-        if (code, password) not in results: results.append((code, password))
+
+    links = []
+    passwords = {}
+    for start, end, url in sorted(candidates, key=lambda item: item[0]):
+        try:
+            code, password = parse_share(url, '')
+        except (ValueError, TypeError):
+            continue
+        links.append((start, end, code))
+        passwords.setdefault(code, set())
+        if password:
+            passwords[code].add(password)
+
+    # URL parameters take precedence. Never borrow a password from an
+    # unrelated URL or guess between conflicting values for the same share.
+    body = ''.join(visible).replace('\u200b', ' ').replace('\ufeff', ' ')
+    if len(passwords) == 1:
+        codes = next(iter(passwords.values()))
+        if not codes:
+            codes.update(PASSWORD.findall(body))
+    elif passwords:
+        explicit = {code for code, codes in passwords.items() if codes}
+        for index, (_, end, code) in enumerate(links):
+            if code in explicit:
+                continue
+            stop = links[index + 1][0] if index + 1 < len(links) else len(body)
+            passwords[code].update(PASSWORD.findall(body[end:min(stop, end + 400)]))
+
+    results = []
+    ambiguous = 0
+    for code, codes in passwords.items():
+        if len(codes) > 1:
+            ambiguous += 1
+        else:
+            results.append((code, next(iter(codes), '')))
     return results, ambiguous
 
 
@@ -545,52 +581,77 @@ class TelegramMonitor:
         key = 'web:' + reference
         checkpoint = self.service.query('SELECT message_id FROM telegram_cursors WHERE channel=?', (key,), one=True)
         if checkpoint is None:
-            page = await self._web.page(reference)
-            messages = page.messages
+            messages = await self._public_history(reference, self.settings['history_limit'])
+            self._start_channel(key, reference, messages)
+            return
+
+        after = checkpoint['message_id']
+        if after == 0:
+            # Telegram treats after=0 as the newest page. Check post 1
+            # separately, then use a positive boundary even if 1 was deleted.
+            page = await self._web.page(reference, before=2)
+            if any(m.id != 1 for m in page.messages):
+                raise PublicChannelError('WEB_PAGE_INVALID')
+            if not self._accept_messages(key, reference, page.messages):
+                return
+            after = 1
+        for _ in range(WEB_PAGES_PER_POLL):
+            if self._closing or self.service._stop.is_set():
+                return
+            page = await self._web.page(reference, after=after)
+            messages = [m for m in page.messages if m.id > after]
             if not messages:
-                self._cursor(key, 0); return
-            if not self.settings['history_limit']:
-                self._cursor(key, messages[-1].id); return
-            found = {m.id: m for m in messages}
-            for _ in range(29):
-                if len(found) >= self.settings['history_limit'] or not page.more_before: break
-                boundary = min(found)
-                page = await self._web.page(reference, before=boundary)
-                older = [m for m in page.messages if m.id < boundary]
-                if not older:
-                    if page.more_before: raise PublicChannelError('WEB_PAGE_INVALID')
-                    break
-                found.update((m.id, m) for m in older)
-            if len(found) < self.settings['history_limit'] and page.more_before:
-                raise PublicChannelError('WEB_HISTORY_LIMIT')
-            messages = [found[i] for i in sorted(found)][-self.settings['history_limit']:]
-            self._cursor(key, messages[0].id-1)
-        else:
-            # The public preview supports ascending pages after a message ID.
-            # One page per tick naturally bounds catch-up without skipping gaps.
-            page = await self._web.page(reference, after=checkpoint['message_id'])
-            messages = [m for m in page.messages if m.id > checkpoint['message_id']]
-        for message in messages:
-            if self._closing or self.service._stop.is_set(): return
-            if not self.ingest(reference, message): return
-            self._cursor(key, message.id)
+                if page.more_after:
+                    raise PublicChannelError('WEB_PAGE_INVALID')
+                return
+            if not self._accept_messages(key, reference, messages) or not page.more_after:
+                return
+            after = messages[-1].id
+
+    async def _public_history(self, reference, limit):
+        from .telegram_web import PublicChannelError
+        page = await self._web.page(reference)
+        found = {m.id: m for m in page.messages}
+        for _ in range(29):
+            if len(found) >= limit or not page.more_before:
+                break
+            if not found:
+                raise PublicChannelError('WEB_PAGE_INVALID')
+            boundary = min(found)
+            page = await self._web.page(reference, before=boundary)
+            older = [m for m in page.messages if m.id < boundary]
+            if not older:
+                if page.more_before or page.messages:
+                    raise PublicChannelError('WEB_PAGE_INVALID')
+                break
+            found.update((m.id, m) for m in older)
+        if len(found) < limit and page.more_before:
+            raise PublicChannelError('WEB_HISTORY_LIMIT')
+        return [found[i] for i in sorted(found)[-max(1, limit):]]
 
     async def _read_channel(self, client, entity, channel):
         checkpoint = self.service.query('SELECT message_id FROM telegram_cursors WHERE channel=?', (channel,), one=True)
         if checkpoint is None:
             messages = await client.get_messages(entity, limit=max(1, self.settings['history_limit']))
-            if not self.settings['history_limit']:
-                self._cursor(channel, messages[0].id if messages else 0); return
-            messages = sorted(messages, key=lambda m: m.id)
-            # Persist the initial boundary before ingesting: backpressure must
-            # never reselect a newer history window and skip unread messages.
-            self._cursor(channel, messages[0].id - 1 if messages else 0)
-        else:
-            messages = [m async for m in client.iter_messages(entity, min_id=checkpoint['message_id'], reverse=True, limit=100)]
+            self._start_channel(channel, channel, sorted(messages, key=lambda m: m.id))
+            return
+        messages = [m async for m in client.iter_messages(entity, min_id=checkpoint['message_id'], reverse=True, limit=100)]
+        self._accept_messages(channel, channel, messages)
+
+    def _start_channel(self, key, channel, messages):
+        if not messages or not self.settings['history_limit']:
+            self._cursor(key, messages[-1].id if messages else 0)
+            return
+        # Pin the history window before a full queue can interrupt intake.
+        self._cursor(key, messages[0].id - 1)
+        self._accept_messages(key, channel, messages)
+
+    def _accept_messages(self, key, channel, messages):
         for message in messages:
-            if self._closing or self.service._stop.is_set(): return
-            if not self.ingest(channel, message): return
-            self._cursor(channel, message.id)
+            if self._closing or self.service._stop.is_set() or not self.ingest(channel, message):
+                return False
+            self._cursor(key, message.id)
+        return True
 
     def _cursor(self, channel, message_id):
         self.service.query('INSERT INTO telegram_cursors VALUES(?,?) ON CONFLICT(channel) DO UPDATE SET message_id=max(message_id,excluded.message_id)', (channel, message_id))

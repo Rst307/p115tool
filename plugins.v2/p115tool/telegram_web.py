@@ -21,6 +21,7 @@ class PublicChannelError(Exception):
 class PublicPage:
     messages: list
     more_before: bool = False
+    more_after: bool = False
 
 
 class _PreviewParser(HTMLParser):
@@ -31,6 +32,7 @@ class _PreviewParser(HTMLParser):
         self.text_depth = 0; self.ignored = 0; self.history = False; self.identity = False
         self.history_closed = False; self.identity_closed = False
         self.more_before = False
+        self.more_after = False
 
     def append(self, value):
         if self.current is None or not self.text_depth or self.ignored: return
@@ -43,15 +45,22 @@ class _PreviewParser(HTMLParser):
         attrs = dict(attributes); classes = set(attrs.get('class', '').split())
         if tag == 'main' and attrs.get('data-url', '').lower() == '/' + self.username:
             self.identity = True
-        if 'tgme_channel_history' in classes: self.history = True
-        if 'tme_messages_more' in classes and re.fullmatch(r'[1-9][0-9]{0,18}', attrs.get('data-before', '')):
-            self.more_before = True
+        if 'tgme_channel_history' in classes:
+            if not self.identity or self.identity_closed or self.history:
+                raise PublicChannelError('WEB_PAGE_INVALID')
+            self.history = True
+        if self.history and not self.history_closed and 'tme_messages_more' in classes:
+            if re.fullmatch(r'[1-9][0-9]{0,18}', attrs.get('data-before', '')):
+                self.more_before = True
+            if re.fullmatch(r'[1-9][0-9]{0,18}', attrs.get('data-after', '')):
+                self.more_after = True
         entry = {'tag': tag, 'message': False, 'text': False, 'ignore': False, 'anchor': None,
                  'history': 'tgme_channel_history' in classes,
                  'identity': tag == 'main' and attrs.get('data-url', '').lower() == '/' + self.username}
         if 'tgme_widget_message' in classes:
             match = re.fullmatch(r'([A-Za-z][A-Za-z0-9_]{3,31})/([1-9][0-9]{0,18})', attrs.get('data-post', ''))
-            if (self.current is not None or not match or match[1].lower() != self.username
+            if (not self.history or self.history_closed or self.current is not None
+                    or not match or match[1].lower() != self.username
                     or int(match[2]) >= 2**63): raise PublicChannelError('WEB_PAGE_INVALID')
             self.current = {'id': int(match[2]), 'text': [], 'entities': [], 'buttons': [], 'length': 0, 'utf16': 0}
             entry['message'] = True
@@ -104,7 +113,8 @@ def parse_preview(html, username):
     if (parser.current is not None or not parser.identity or not parser.history
             or not parser.history_closed or not parser.identity_closed):
         raise PublicChannelError('WEB_CHANNEL_UNAVAILABLE')
-    return PublicPage([parser.messages[key] for key in sorted(parser.messages)], parser.more_before)
+    return PublicPage([parser.messages[key] for key in sorted(parser.messages)],
+                      parser.more_before, parser.more_after)
 
 
 class PublicChannelReader:

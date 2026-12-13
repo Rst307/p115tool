@@ -20,6 +20,22 @@ def message(text='', ident=1, **kwargs):
 
 
 class ParserTests(unittest.TestCase):
+    def test_channel_copy_punctuation_and_zero_width_separators(self):
+        for text in ('https://115.com/s/abcdef（提取码：ab12）',
+                     '【https://115cdn.com/s/abcdef】 提取码：\u200bab12',
+                     'https://115.com/s/abcdef?password=ab12。'):
+            with self.subTest(text=text):
+                self.assertEqual(extract_shares(message(text)), ([('abcdef', 'ab12')], 0))
+
+    def test_repeated_visible_share_never_queues_blank_and_coded_versions(self):
+        link = 'https://115.com/s/abcdef'
+        self.assertEqual(extract_shares(message(f'{link}\n{link}?password=ab12')), ([('abcdef', 'ab12')], 0))
+        self.assertEqual(extract_shares(message(f'{link}?password=ab12\n{link}?password=cd34')), ([], 1))
+
+    def test_password_from_unrelated_url_is_ignored(self):
+        item = message('https://115.com/s/abcdef\nhttps://other.test/?password=cd34')
+        self.assertEqual(extract_shares(item), ([('abcdef', '')], 0))
+
     def test_visible_links_and_inline_password(self):
         self.assertEqual(extract_shares(message('https://115.com/s/abcdef?password=a1b2')), ([('abcdef', 'a1b2')], 0))
 
