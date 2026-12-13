@@ -1,7 +1,7 @@
 <script setup>
 import {ref,computed,onMounted,onUnmounted} from 'vue'
 import {post,requestErrorMessage} from './host'
-import {storageTypes,storageStages,storagePhases,storageErrorMessage,conversionResultMessage,virtualizationPayload,temporaryStorageHint,storageActionMessage,recycleCheckpointMessage,canSubmitShare,recycleEmptyMessage} from './storage'
+import {storageTypes,storageStages,storagePhases,storageErrorMessage,conversionResultMessage,virtualizationPayload,temporaryStorageHint,storageActionMessage,recycleCheckpointMessage,canSubmitShare,recycleEmptyMessage,summarizeImportQueue,orderImportTasks,importTaskTitle,formatImportMetrics,formatImportTime,importTaskStateMeta} from './storage'
 const props=defineProps({api:Object,generating:Boolean})
 const emit=defineEmits(['configure'])
 const items=ref([]),total=ref(0),page=ref(1),kind=ref('ALL'),search=ref(''),selected=ref([])
@@ -9,6 +9,18 @@ const job=ref({state:'IDLE'}),working=ref(false),loading=ref(false),error=ref(''
 const days=ref(7),automatic=ref(true),consent=ref(false),virtualDialog=ref(false),importDialog=ref(false)
 const allActual=ref(false),queued=ref(false)
 const importQueue=ref({pending:0,limit:100,tasks:[]})
+const queueExpanded=ref(false),queueFilter=ref('ALL')
+const queueStats=computed(()=>summarizeImportQueue(importQueue.value.tasks))
+const activeQueueTasks=computed(()=>orderImportTasks(importQueue.value.tasks,'ACTIVE'))
+const effectiveQueueFilter=computed(()=>{
+  if(queueFilter.value==='ACTIVE' && !queueStats.value.active)return 'ALL'
+  if(queueFilter.value==='DONE' && !queueStats.value.done)return 'ALL'
+  if(queueFilter.value==='ATTENTION' && !queueStats.value.attention)return 'ALL'
+  return queueFilter.value
+})
+const visibleQueueTasks=computed(()=>orderImportTasks(importQueue.value.tasks,effectiveQueueFilter.value))
+const latestAttentionTask=computed(()=>orderImportTasks(importQueue.value.tasks,'ATTENTION')[0] || null)
+function openQueueFilter(value){queueFilter.value=value;queueExpanded.value=true}
 const purgeSource=ref(true),recycleKeyConfigured=ref(false)
 const deleteDialog=ref(false),deleteIds=ref([])
 const tempConfigured=ref(null),purgeEnabled=ref(false),purgeBlocked=ref(false)
@@ -44,7 +56,8 @@ async function refresh(){
   finally{loading.value=false}
 }
 async function act(payload){
-  if(payload.action==='import_share' ? shareImportBlocked.value : blocked.value)return
+  const rejected=payload.action==='clear_import_history' ? working.value : payload.action==='import_share' ? shareImportBlocked.value : blocked.value
+  if(rejected)return
   working.value=true;error.value='';notice.value=''
   try{
     const result=await post(props.api,'action',payload)
@@ -165,19 +178,95 @@ onUnmounted(()=>{clearInterval(timer);link.value='';password.value='';share.valu
     <div v-for="result in (job.results || []).filter(r=>r.state==='FAILED')" :key="result.id" class="mt-2">文件 {{result.id}}：{{conversionResultMessage(result)}}<span v-if="result.upstream_code!=null">（115错误码：{{result.upstream_code}}）</span></div>
   </v-alert>
 
-  <div v-if="importQueue.tasks.length" class="p115-queue-card" aria-label="分享导入队列">
-    <div class="p115-actions mb-2">
-      <h3>分享导入队列</h3>
-      <span class="p115-count">等待 {{importQueue.pending}} / {{importQueue.limit}}</span>
+  <section v-if="importQueue.tasks.length" class="p115-queue-card" aria-label="分享导入队列">
+    <div class="p115-queue-head">
+      <div class="p115-queue-title-group">
+        <div :class="['p115-queue-icon', {'p115-queue-icon-active': queueStats.running > 0}]">
+          <v-icon size="18" :color="queueStats.running ? 'primary' : undefined">{{queueStats.running ? 'mdi-tray-arrow-down' : 'mdi-tray-full'}}</v-icon>
+        </div>
+        <h3>分享导入队列</h3>
+        <div class="p115-queue-pills">
+          <button v-if="queueStats.running" type="button" class="p115-qpill p115-qpill-primary" @click="openQueueFilter('ACTIVE')"><span class="p115-qdot"/>处理中 {{queueStats.running}}</button>
+          <button v-if="importQueue.pending" type="button" class="p115-qpill" @click="openQueueFilter('ACTIVE')">等待 {{importQueue.pending}} / {{importQueue.limit}}</button>
+          <button v-if="queueStats.done" type="button" class="p115-qpill p115-qpill-success" @click="openQueueFilter('DONE')">完成 {{queueStats.done}}</button>
+          <button v-if="queueStats.attention" type="button" class="p115-qpill p115-qpill-error" @click="openQueueFilter('ATTENTION')">异常 {{queueStats.attention}}</button>
+        </div>
+      </div>
+      <div class="p115-queue-controls">
+        <v-btn v-if="queueStats.finished" variant="text" size="small" density="comfortable" prepend-icon="mdi-broom" :disabled="working" @click="act({action:'clear_import_history'})">清空已结束</v-btn>
+        <v-btn variant="tonal" size="small" density="comfortable" :append-icon="queueExpanded ? 'mdi-chevron-up' : 'mdi-chevron-down'" :aria-expanded="queueExpanded" @click="queueExpanded=!queueExpanded">{{queueExpanded ? '收起记录' : `展开记录（${queueStats.total}）`}}</v-btn>
+      </div>
     </div>
-    <p class="p115-note mb-2">可继续添加分享，按提交顺序处理。单项失败后继续下一项；等待项仅保存在内存中，插件重启后需重新添加。保留最近50项已结束任务。</p>
-    <div v-for="task in importQueue.tasks" :key="task.id" class="p115-queue-item" aria-live="polite">
-      <strong>分享任务 {{task.number}}</strong> · {{({QUEUED:'等待中',RUNNING:'处理中',DONE:'完成',PARTIAL:'部分未完成',FAILED:'失败',INTERRUPTED:'已中断'})[task.state] || '待核实'}}
-      <span v-if="task.state!=='QUEUED'"> · 成功 {{task.done || 0}}，未完成 {{task.failed || 0}}<span v-if="task.total!=null">，共 {{task.total}} 个</span></span>
-      <span v-if="task.state==='RUNNING' && task.phase==='SCANNING'"> · 已扫描 {{task.scanned || 0}} 个目录，发现 {{task.found || 0}} 个视频</span>
-      <div v-if="task.error" class="p115-failed mt-1">{{storageErrorMessage(task.error)}}</div>
+
+    <div v-if="!queueExpanded && activeQueueTasks.length" class="p115-queue-list p115-queue-spotlight" aria-live="polite">
+      <div v-for="task in activeQueueTasks.slice(0,2)" :key="task.id" :class="['p115-queue-row', `p115-queue-row-${importTaskStateMeta(task.state).tone}`]">
+        <div class="p115-queue-row-main">
+          <div class="p115-queue-row-left">
+            <span :class="['p115-qstatus', `p115-qstatus-${importTaskStateMeta(task.state).tone}`]"><span v-if="task.state==='RUNNING'" class="p115-qdot"/>{{importTaskStateMeta(task.state).label}}</span>
+            <span class="p115-qnum">#{{task.number}}</span>
+            <span class="p115-qtitle" :title="importTaskTitle(task).allNames.join(' / ') || undefined">{{importTaskTitle(task).primary}}</span>
+            <span v-if="importTaskTitle(task).extraCount" class="p115-qextra" :title="importTaskTitle(task).allNames.join('\n')">+{{importTaskTitle(task).extraCount}}</span>
+          </div>
+          <div class="p115-queue-row-right">
+            <span class="p115-qmetric">{{formatImportMetrics(task).text}}</span>
+            <span v-if="formatImportTime(task.started_at)" class="p115-qtime">{{formatImportTime(task.started_at)}}</span>
+          </div>
+        </div>
+        <v-progress-linear v-if="task.state==='RUNNING'" :indeterminate="formatImportMetrics(task).progress===null" :model-value="formatImportMetrics(task).progress || 0" color="primary" height="4" rounded class="mt-2" aria-label="当前分享导入进度"/>
+      </div>
+      <div v-if="activeQueueTasks.length>2" class="p115-queue-more">
+        <span>另有 {{activeQueueTasks.length - 2}} 项排队等待处理</span>
+        <button type="button" class="p115-qlink" @click="openQueueFilter('ACTIVE')">查看队列</button>
+      </div>
     </div>
-  </div>
+
+    <div v-else-if="!queueExpanded && latestAttentionTask" class="p115-queue-alert-strip" aria-live="polite">
+      <v-icon size="16" color="error" class="p115-queue-alert-icon">mdi-alert-circle-outline</v-icon>
+      <div class="p115-grow p115-queue-alert-text">
+        <strong>#{{latestAttentionTask.number}} {{importTaskTitle(latestAttentionTask).primary}}</strong>
+        <span>{{latestAttentionTask.error ? storageErrorMessage(latestAttentionTask.error) : importTaskStateMeta(latestAttentionTask.state).label}}</span>
+      </div>
+      <button type="button" class="p115-qlink" @click="openQueueFilter('ATTENTION')">查看异常</button>
+    </div>
+
+    <div v-if="queueExpanded" class="p115-queue-body">
+      <div class="p115-queue-subbar">
+        <div class="p115-queue-tabs" role="tablist" aria-label="筛选分享队列任务">
+          <button type="button" role="tab" :aria-selected="effectiveQueueFilter==='ALL'" @click="queueFilter='ALL'">全部 {{queueStats.total}}</button>
+          <button v-if="queueStats.active" type="button" role="tab" :aria-selected="effectiveQueueFilter==='ACTIVE'" @click="queueFilter='ACTIVE'">进行中 {{queueStats.active}}</button>
+          <button v-if="queueStats.done" type="button" role="tab" :aria-selected="effectiveQueueFilter==='DONE'" @click="queueFilter='DONE'">已完成 {{queueStats.done}}</button>
+          <button v-if="queueStats.attention" type="button" role="tab" :aria-selected="effectiveQueueFilter==='ATTENTION'" @click="queueFilter='ATTENTION'">异常 {{queueStats.attention}}</button>
+        </div>
+        <span class="p115-queue-meta-hint">最新优先 · 保留最近 50 项已结束</span>
+      </div>
+
+      <div class="p115-queue-list" aria-live="polite">
+        <div v-for="task in visibleQueueTasks" :key="task.id" :class="['p115-queue-row', `p115-queue-row-${importTaskStateMeta(task.state).tone}`]">
+          <div class="p115-queue-row-main">
+            <div class="p115-queue-row-left">
+              <span :class="['p115-qstatus', `p115-qstatus-${importTaskStateMeta(task.state).tone}`]"><span v-if="task.state==='RUNNING'" class="p115-qdot"/>{{importTaskStateMeta(task.state).label}}</span>
+              <span class="p115-qnum">#{{task.number}}</span>
+              <span class="p115-qtitle" :title="importTaskTitle(task).allNames.join(' / ') || undefined">{{importTaskTitle(task).primary}}</span>
+              <span v-if="importTaskTitle(task).extraCount" class="p115-qextra" :title="importTaskTitle(task).allNames.join('\n')">+{{importTaskTitle(task).extraCount}}</span>
+            </div>
+            <div class="p115-queue-row-right">
+              <span :class="['p115-qmetric', {'p115-qmetric-fail': formatImportMetrics(task).failedCount > 0}]">{{formatImportMetrics(task).text}}</span>
+              <span v-if="formatImportMetrics(task).upgraded" class="p115-qtag">升级 {{formatImportMetrics(task).upgraded}}</span>
+              <span v-if="formatImportMetrics(task).skipped" class="p115-qtag">跳过 {{formatImportMetrics(task).skipped}}</span>
+              <span v-if="formatImportTime(task.started_at)" class="p115-qtime">{{formatImportTime(task.started_at)}}</span>
+            </div>
+          </div>
+          <v-progress-linear v-if="task.state==='RUNNING'" :indeterminate="formatImportMetrics(task).progress===null" :model-value="formatImportMetrics(task).progress || 0" color="primary" height="4" rounded class="mt-2" aria-label="当前分享导入进度"/>
+          <div v-if="task.error" class="p115-queue-error">
+            <v-icon size="14" color="error">mdi-alert-circle-outline</v-icon>
+            <span>{{storageErrorMessage(task.error)}}</span>
+          </div>
+        </div>
+      </div>
+
+      <p class="p115-queue-foot">可继续添加分享并按提交顺序处理；单项失败后继续下一项。等待项仅保存在内存中，插件重启后需重新添加。</p>
+    </div>
+  </section>
 
   <div class="p115-filter-bar">
     <v-select v-model="kind" :items="[{title:'全部资源',value:'ALL'},{title:'实际存储',value:'ACTUAL'},{title:'虚拟存储',value:'VIRTUAL'}]" label="存储类型" variant="outlined" density="compact" hide-details @update:model-value="filter"/>

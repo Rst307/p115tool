@@ -205,6 +205,12 @@ class StorageManager:
             return {'pending':len(self._import_queue),'limit':IMPORT_QUEUE_LIMIT,
                     'tasks':[dict(task) for task in self._import_tasks]}
 
+    def clear_import_history(self):
+        with self.service._lock:
+            before=len(self._import_tasks)
+            self._import_tasks=[t for t in self._import_tasks if t['state'] in ('QUEUED','RUNNING')]
+            return {'state':'IMPORT_HISTORY_CLEARED','cleared':before-len(self._import_tasks)}
+
     def _enqueue_import(self, args):
         if args[0] in self._import_keys:
             return {'state':'ALREADY_QUEUED','task_id':self._import_keys[args[0]]}

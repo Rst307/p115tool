@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {storageTypes,virtualizationPayload,storageActionMessage,storageErrorMessage,recycleCheckpointMessage,conversionResultMessage,canSubmitShare,recycleEmptyMessage} from '../src/storage.js'
+import {storageTypes,virtualizationPayload,storageActionMessage,storageErrorMessage,recycleCheckpointMessage,conversionResultMessage,canSubmitShare,recycleEmptyMessage,summarizeImportQueue,orderImportTasks,importTaskTitle,formatImportMetrics,formatImportTime,importTaskStateMeta} from '../src/storage.js'
 
 test('scheduled whole-bin deletion shows unknown and verified outcomes without private errors',()=>{
   assert.match(recycleEmptyMessage({stage:'UNKNOWN'}),/暂停.*只读核实/)
@@ -86,4 +86,36 @@ test('conversion failure shows safe interface and step while preserving unknown-
   assert.doesNotMatch(conversionResultMessage({error:'PRIVATE',reason:'PRIVATE',operation:'PRIVATE',phase:'PRIVATE'}),/PRIVATE/)
   assert.match(storageErrorMessage('SOURCE_MISSING'),/重新扫描/)
   assert.match(storageErrorMessage('STRM_PERMISSION_DENIED'),/权限/)
+})
+
+test('import queue helpers prioritize running, fifo queued, then newest finished tasks',()=>{
+  const tasks=[
+    {id:'a',number:55,state:'DONE',done:1,failed:0,total:1,media_names:['电影 A (2024)']},
+    {id:'b',number:56,state:'FAILED',done:0,failed:1,error:'VIRTUAL_ORGANIZE_FAILED'},
+    {id:'c',number:57,state:'DONE',done:3,failed:0,total:3,upgraded:1,skipped:1,media_names:['剧集 B S01E01','剧集 B S01E02']},
+    {id:'d',number:58,state:'RUNNING',phase:'IMPORTING',done:2,failed:0,total:4},
+    {id:'e',number:59,state:'QUEUED',done:0,failed:0},
+    {id:'f',number:60,state:'QUEUED',done:0,failed:0},
+  ]
+  assert.deepEqual(summarizeImportQueue(tasks),{total:6,running:1,queued:2,active:3,done:2,attention:1,finished:3})
+  assert.deepEqual(orderImportTasks(tasks,'ALL').map(t=>t.number),[58,59,60,57,56,55])
+  assert.deepEqual(orderImportTasks(tasks,'ACTIVE').map(t=>t.number),[58,59,60])
+  assert.deepEqual(orderImportTasks(tasks,'DONE').map(t=>t.number),[57,55])
+  assert.deepEqual(orderImportTasks(tasks,'ATTENTION').map(t=>t.number),[56])
+  assert.deepEqual(importTaskTitle(tasks[2]),{primary:'剧集 B S01E01',extraCount:1,allNames:['剧集 B S01E01','剧集 B S01E02'],hasMedia:true})
+  assert.deepEqual(importTaskTitle(tasks[1]),{primary:'分享任务 56',extraCount:0,allNames:[],hasMedia:false})
+  assert.equal(formatImportMetrics(tasks[0]).text,'成功 1 个')
+  assert.equal(formatImportMetrics(tasks[1]).text,'成功 0 · 未完成 1')
+  assert.equal(formatImportMetrics(tasks[3]).progress,50)
+  assert.equal(formatImportMetrics({state:'RUNNING',phase:'SCANNING',scanned:3,found:12}).text,'已扫描 3 目录 · 发现 12 视频')
+  assert.equal(formatImportMetrics(tasks[4]).text,'排队等待处理')
+  assert.equal(importTaskStateMeta('UNKNOWN_X').label,'待核实')
+  const now=new Date(2026,11,13,12,0,0).getTime()
+  const sameDay=new Date(2026,11,13,9,5,0).getTime()/1000
+  const prevDay=new Date(2026,11,12,23,40,0).getTime()/1000
+  assert.equal(formatImportTime(sameDay,now),'09:05')
+  assert.equal(formatImportTime(prevDay,now),'12-12 23:40')
+  assert.equal(formatImportTime(null,now),'')
+  assert.match(storageActionMessage({state:'IMPORT_HISTORY_CLEARED',cleared:4}),/已清空 4 条/)
+  assert.match(storageActionMessage({state:'IMPORT_HISTORY_CLEARED',cleared:0}),/暂无可清空/)
 })

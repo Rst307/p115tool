@@ -15,8 +15,104 @@ export function storageActionMessage(result) {
   if(result?.state==='BUSY') return '已有任务运行，请完成后再提交。'
   if(result?.state==='ATTACHED') return '分享已接入，可再次提交虚拟化继续验证。'
   if(result?.state==='RUNNING') return '任务已提交，状态每3秒更新。'
+  if(result?.state==='IMPORT_HISTORY_CLEARED') return result.cleared ? `已清空 ${result.cleared} 条已结束的分享导入记录。` : '暂无可清空的已结束记录。'
   if(result?.state==='RECYCLE_KEY_REQUIRED') return '请先在存储设置中填写115回收站六位安全密钥并保存，再执行本次永久删除。尚未创建分享或删除源文件。'
   return '提交状态未确认，请刷新并核实结果。'
+}
+
+export const importQueueStates = {
+  RUNNING: { label: '处理中', tone: 'primary' },
+  QUEUED: { label: '等待中', tone: 'neutral' },
+  DONE: { label: '完成', tone: 'success' },
+  PARTIAL: { label: '部分未完成', tone: 'warning' },
+  FAILED: { label: '失败', tone: 'error' },
+  INTERRUPTED: { label: '已中断', tone: 'warning' },
+}
+
+export function importTaskStateMeta(state) {
+  return importQueueStates[state] || { label: '待核实', tone: 'warning' }
+}
+
+export function isActiveImportTask(task) {
+  return task?.state === 'RUNNING' || task?.state === 'QUEUED'
+}
+
+export function isAttentionImportTask(task) {
+  return Boolean(task) && task.state !== 'RUNNING' && task.state !== 'QUEUED' && task.state !== 'DONE'
+}
+
+export function summarizeImportQueue(tasks = []) {
+  const list = Array.isArray(tasks) ? tasks : []
+  let running = 0, queued = 0, done = 0, attention = 0
+  for (const task of list) {
+    if (task?.state === 'RUNNING') running += 1
+    else if (task?.state === 'QUEUED') queued += 1
+    else if (task?.state === 'DONE') done += 1
+    else attention += 1
+  }
+  return { total: list.length, running, queued, active: running + queued, done, attention, finished: done + attention }
+}
+
+export function orderImportTasks(tasks = [], filter = 'ALL') {
+  const list = Array.isArray(tasks) ? tasks : []
+  const filtered = list.filter(task => {
+    if (filter === 'ACTIVE') return isActiveImportTask(task)
+    if (filter === 'DONE') return task?.state === 'DONE'
+    if (filter === 'ATTENTION') return isAttentionImportTask(task)
+    return true
+  })
+  const rank = task => (task?.state === 'RUNNING' ? 0 : task?.state === 'QUEUED' ? 1 : 2)
+  return [...filtered].sort((a, b) => {
+    const diff = rank(a) - rank(b)
+    if (diff !== 0) return diff
+    const na = Number(a?.number) || 0
+    const nb = Number(b?.number) || 0
+    return rank(a) === 1 ? na - nb : nb - na
+  })
+}
+
+export function importTaskTitle(task) {
+  const names = Array.isArray(task?.media_names) ? task.media_names.filter(name => typeof name === 'string' && name.trim()) : []
+  if (names.length) return { primary: names[0], extraCount: names.length - 1, allNames: names, hasMedia: true }
+  const number = task?.number != null ? ` ${task.number}` : ''
+  return { primary: `分享任务${number}`, extraCount: 0, allNames: [], hasMedia: false }
+}
+
+export function formatImportMetrics(task) {
+  const state = task?.state
+  const done = task?.done || 0
+  const failed = task?.failed || 0
+  const total = task?.total
+  const upgraded = task?.upgraded || 0
+  const skipped = task?.skipped || 0
+  if (state === 'QUEUED') return { text: '排队等待处理', failedCount: 0, upgraded: 0, skipped: 0, progress: null }
+  if (state === 'RUNNING' && task?.phase === 'SCANNING') {
+    return { text: `已扫描 ${task.scanned || 0} 目录 · 发现 ${task.found || 0} 视频`, failedCount: 0, upgraded: 0, skipped: 0, progress: null }
+  }
+  if (state === 'RUNNING' && task?.phase === 'STARTING') {
+    return { text: '准备读取分享内容', failedCount: 0, upgraded: 0, skipped: 0, progress: null }
+  }
+  const progress = state === 'RUNNING' && total > 0 ? Math.min(100, Math.round(100 * (done + failed) / total)) : null
+  let text
+  if (failed === 0 && total != null && done === total) text = `成功 ${done} 个`
+  else if (failed === 0 && total != null) text = `已处理 ${done} / ${total}`
+  else if (failed === 0) text = `成功 ${done} 个`
+  else if (total != null) text = `成功 ${done} · 未完成 ${failed} / 共 ${total}`
+  else text = `成功 ${done} · 未完成 ${failed}`
+  return { text, failedCount: failed, upgraded, skipped, progress }
+}
+
+export function formatImportTime(timestamp, now = Date.now()) {
+  if (!Number.isFinite(timestamp) || timestamp <= 0) return ''
+  const date = new Date(timestamp * 1000)
+  if (Number.isNaN(date.getTime())) return ''
+  const ref = new Date(now)
+  const pad = value => String(value).padStart(2, '0')
+  const hm = `${pad(date.getHours())}:${pad(date.getMinutes())}`
+  if (date.getFullYear() === ref.getFullYear() && date.getMonth() === ref.getMonth() && date.getDate() === ref.getDate()) {
+    return hm
+  }
+  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${hm}`
 }
 export const storageStages = {
   READY:'可用', SHARE_CREATING:'创建分享中', SHARE_CREATE_UNKNOWN:'分享创建结果未知',
