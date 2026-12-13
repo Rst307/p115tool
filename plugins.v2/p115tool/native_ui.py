@@ -46,6 +46,7 @@ def dispatch(plugin,route,payload):
         if route=='data' and payload=={'kind':'ai_imports'}: return service.ai_imports.status()
         if route=='action' and payload=={'action':'issue_ai_key'}: return service.ai_imports.issue()
         if route=='action' and payload=={'action':'revoke_ai_key'}: return service.ai_imports.revoke()
+        if route=='action' and payload=={'action':'revoke_ai_sessions'}: return service.ai_imports.page.revoke_all()
         if route=='data' and payload=={'kind':'cookie_status'}: return service.client.cookie_status()
         if route=='data' and payload=={'kind':'telegram'}: return service.telegram.snapshot()
         if route=='data' and set(payload)=={'kind','page','state','search'} and payload['kind']=='telegram':

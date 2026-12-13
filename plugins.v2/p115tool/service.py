@@ -43,7 +43,9 @@ class Service:
                 fcntl.flock(self._file_lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
             self.strm=StrmManager(config)
             with closing(sqlite3.connect(self.path)) as db,db:
-                db.executescript('''CREATE TABLE IF NOT EXISTS strm_files (
+                db.executescript('''CREATE TABLE IF NOT EXISTS ai_page_sessions (
+                    token_hash TEXT PRIMARY KEY, expires INTEGER NOT NULL);
+                    CREATE TABLE IF NOT EXISTS strm_files (
                     file_id TEXT PRIMARY KEY,token TEXT UNIQUE NOT NULL,pickcode TEXT NOT NULL,
                     name TEXT NOT NULL,size INTEGER NOT NULL,sha1 TEXT NOT NULL,parent_id TEXT NOT NULL,
                     relative_path TEXT NOT NULL,strm_path TEXT);

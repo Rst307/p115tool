@@ -29,7 +29,9 @@ def build():
             if not path.is_file() or '__pycache__' in path.parts or path.suffix in ('.pyc', '.pyo'): continue
             yield path
     plugin_files = list(files(PLUGIN))
-    assert all(p.suffix in ('.py','.txt','.js','.css','.json') for p in plugin_files)
+    page = PLUGIN / 'web' / 'ai.html'
+    assert page in plugin_files
+    assert all(p == page or p.suffix in ('.py','.txt','.js','.css','.json') for p in plugin_files)
     repository_files = list(plugin_files)
     for name in ('README.md','AGENTS.md','package.v2.json','pyproject.toml','.gitignore'):
         repository_files.append(ROOT / name)

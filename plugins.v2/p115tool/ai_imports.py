@@ -43,6 +43,8 @@ class AIImports:
         self._tasks = {}
         self._submissions = deque()
         self._queries = deque()
+        from .ai_page import PageSessions
+        self.page = PageSessions(self)
 
     def status(self):
         cfg = self.service.config
@@ -52,6 +54,7 @@ class AIImports:
     def _replace(self, value):
         private_write(self.path, value)
         self._digest = value
+        self.page.latest.clear()
         self._tasks.clear()
         self._submissions.clear()
         self._queries.clear()
