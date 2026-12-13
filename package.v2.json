@@ -3,7 +3,7 @@
     "name": "115 工具箱",
     "description": "实际与虚拟存储、分享临时转存、分类STRM及302播放",
     "labels": "115,STRM,媒体管理",
-    "version": "0.2.84",
+    "version": "0.2.85",
     "system_version": ">=2.15.6,<3",
     "icon": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Frontend/refs/heads/v2/src/assets/images/misc/u115.png",
     "author": "Rst307",
@@ -11,6 +11,7 @@
     "v3": false,
     "release": true,
     "history": {
+      "v0.2.85": "新增默认关闭的 AI 加剧 API。使用独立密钥提交 115 分享、生成虚拟 STRM 并查询任务进度，支持密钥重置与撤销。",
       "v0.2.84": "增加可选的 Emby 下一集预转存，合并并发媒体查询、临时根目录与首次副本核实，记录分段起播耗时",
       "v0.2.83": "重设计分享导入队列界面：默认折叠为紧凑状态摘要栏与最新异常提示，展开后按运行中、等待顺序、最新已结束排序，支持状态筛选、限高滚动列表、识别剧名与时间展示，并新增安全清空已结束内存记录按钮",
       "v0.2.82": "重写 Telegram 频道分享识别与增量导入，修复中文括号漏导、链接与按钮重复入队、空频道积压漏读。公开频道每轮最多续读 5 页。",

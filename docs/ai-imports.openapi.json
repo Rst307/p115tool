@@ -1,0 +1,282 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "115 工具箱 · AI 加剧",
+    "version": "1.0.0",
+    "description": "仅在用户授权时添加指定的 115 分享并查询任务。请在认证设置中提供独立的 Bearer 密钥。"
+  },
+  "servers": [
+    {
+      "url": "https://moviepilot.example.com"
+    }
+  ],
+  "security": [
+    {
+      "bearerAuth": []
+    }
+  ],
+  "paths": {
+    "/api/v1/plugin/P115Tool/ai/imports": {
+      "post": {
+        "operationId": "add115Share",
+        "summary": "将一个 115 分享中的全部支持视频加入虚拟库",
+        "description": "用户明确要求导入时调用。可在 link 内携带提取码或另填 password。返回 QUEUED 或 RUNNING 只代表已受理，请保留 task_id 查询结果。",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "link"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "link": {
+                    "type": "string",
+                    "format": "uri",
+                    "maxLength": 2048,
+                    "description": "115 原始分享链接，支持 115.com、www.115.com 和 115cdn.com 的 /s/ 路径"
+                  },
+                  "password": {
+                    "type": "string",
+                    "pattern": "^([a-zA-Z0-9]{4})?$",
+                    "description": "可选的四位提取码，链接已带密码时省略"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "复用已有任务",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImportTask"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "已受理，请查询任务状态",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImportTask"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "请检查 Bearer 密钥和插件状态",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "分享已由其他任务处理，或未配置 Cookie 模式",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "请检查链接和提取码",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "限频或队列已满，请至少等待 60 秒",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "插件暂时不可用，请向用户报告",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "请求格式错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/plugin/P115Tool/ai/imports/{task_id}": {
+      "get": {
+        "operationId": "get115Import",
+        "summary": "查询本密钥提交的单个导入任务",
+        "description": "每 5 秒最多查询一次。仅 DONE 表示处理完成，请区分处理数、跳过数和失败数。遇到终态或 404 停止查询，不自动重新提交。",
+        "parameters": [
+          {
+            "name": "task_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{32}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "任务进度或结果",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImportTask"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "请检查 Bearer 密钥和插件状态",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "没有可查记录",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "分享已由其他任务处理，或未配置 Cookie 模式",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "限频或队列已满，请至少等待 60 秒",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "插件暂时不可用，请向用户报告",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer"
+      }
+    },
+    "schemas": {
+      "ImportTask": {
+        "type": "object",
+        "required": [
+          "state",
+          "task_id",
+          "done",
+          "failed"
+        ],
+        "properties": {
+          "task_id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "QUEUED",
+              "RUNNING",
+              "DONE",
+              "PARTIAL",
+              "FAILED",
+              "INTERRUPTED"
+            ]
+          },
+          "done": {
+            "type": "integer",
+            "description": "已处理成功数，包括跳过项"
+          },
+          "failed": {
+            "type": "integer"
+          },
+          "found": {
+            "type": "integer"
+          },
+          "total": {
+            "type": "integer"
+          },
+          "skipped": {
+            "type": "integer"
+          },
+          "error": {
+            "type": "string"
+          }
+        }
+      },
+      "Error": {
+        "type": "object",
+        "required": [
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  }
+}

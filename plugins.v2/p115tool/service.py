@@ -68,6 +68,8 @@ class Service:
             if old.get('state')=='RUNNING': old['state']='INTERRUPTED'; self._save_state(old)
             from .storage import StorageManager
             self.storage=StorageManager(self)
+            from .ai_imports import AIImports
+            self.ai_imports=AIImports(self)
             from .telegram import TelegramMonitor
             self.telegram=TelegramMonitor(self)
             from .emby_proxy import EmbyProxyServer

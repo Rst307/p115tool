@@ -43,6 +43,9 @@ def dispatch(plugin,route,payload):
                     'jobs':[],'account':{},'metrics':{},'daily':{},'cumulative':{}}
         service=plugin._service
         if not service: raise ToolError('Service unavailable')
+        if route=='data' and payload=={'kind':'ai_imports'}: return service.ai_imports.status()
+        if route=='action' and payload=={'action':'issue_ai_key'}: return service.ai_imports.issue()
+        if route=='action' and payload=={'action':'revoke_ai_key'}: return service.ai_imports.revoke()
         if route=='data' and payload=={'kind':'cookie_status'}: return service.client.cookie_status()
         if route=='data' and payload=={'kind':'telegram'}: return service.telegram.snapshot()
         if route=='data' and set(payload)=={'kind','page','state','search'} and payload['kind']=='telegram':
@@ -120,7 +123,7 @@ def routes(plugin):
                     if len(raw)>65536: raise HTTPException(413,'Request too large')
                 payload=decode(raw)
                 result = await run_in_threadpool(dispatch,plugin,route,payload)
-                if route=='cookie_qr':
+                if route=='cookie_qr' or (route=='action' and payload.get('action')=='issue_ai_key'):
                     return JSONResponse(result, headers={'Cache-Control': 'no-store'})
                 return result
             except HTTPException: raise

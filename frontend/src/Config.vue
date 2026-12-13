@@ -2,6 +2,7 @@
 import { ref, computed, watch, onBeforeUnmount } from 'vue'
 import { post, saveConfiguration, requestErrorMessage } from './host'
 import { configurationSection } from './navigation'
+import AiImports from './AiImports.vue'
 import './ui.css'
 const props=defineProps({initialConfig:{type:Object,default:()=>({})},api:Object})
 const emit=defineEmits(['save','close','switch'])
@@ -256,6 +257,9 @@ async function save() {
       </div>
     </details>
   </section>
+
+  <AiImports v-if="tab==='connection' && initial.enabled" :api="props.api"/>
+  <p v-else-if="tab==='connection'" class="p115-note">如需使用 AI 加剧 API，请先启用插件并保存，再打开通用连接。</p>
 
   <section v-if="tab==='strm'" class="p115-section">
     <div class="p115-section-heading">
